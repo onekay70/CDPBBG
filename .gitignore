@@ -1,0 +1,4 @@
+cyber.db*
+backups/
+data.json*
+node_modules/

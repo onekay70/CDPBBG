@@ -1,0 +1,430 @@
+
+// Cyber Dynasty PBBG v0.6 - SQLite + backups + admin + account security
+// Needs Node 22.5+ (built-in node:sqlite, no npm install).   Run: node server.js
+// CLI:  node server.js admin grant <name> | admin revoke <name> | reset-password <name> <newpass> | unban <name> | backup | stats
+const http=require('http'),https=require('https'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const {DatabaseSync}=require('node:sqlite');
+const E=process.env,PORT=+(E.PORT||3000),DATA_DIR=E.DATA_DIR||__dirname,DB_PATH=path.join(DATA_DIR,'cyber.db'),BACKUP_DIR=path.join(DATA_DIR,'backups');
+const TZ=+(E.TZ_OFFSET_HOURS??8),JOIN_H=+(E.WAR_JOIN_HOURS??12),SEASON_WEEKS=+(E.SEASON_WEEKS??4),CARRY=+(E.SEASON_CARRY??.2),MIN_FIGHTS=+(E.SEASON_MIN_FIGHTS??5);
+const MM_MIN_POOL=+(E.MATCH_MIN_POOL??5);
+const BACKUP_HOURS=+(E.BACKUP_HOURS??6),BACKUP_KEEP=+(E.BACKUP_KEEP??14);
+const SESSION_DAYS=+(E.SESSION_DAYS??30),MAX_SESSIONS=5,REG_PER_HOUR=+(E.REG_PER_HOUR??5);
+const TRUST_PROXY=E.TRUST_PROXY==='1',FORCE_HTTPS=E.FORCE_HTTPS==='1',TLS_CERT=E.TLS_CERT,TLS_KEY=E.TLS_KEY;
+const COOKIE='cd_sid';
+
+// ================= storage layer =================
+if(!fs.existsSync(DATA_DIR))fs.mkdirSync(DATA_DIR,{recursive:true});
+const db=new DatabaseSync(DB_PATH);
+try{fs.chmodSync(DB_PATH,0o600)}catch{}
+db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS players(k TEXT PRIMARY KEY,name TEXT,token TEXT,lv INT,xp INT,rep INT,sf INT,sw INT,sl INT,gang TEXT,data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS i_rep ON players(rep DESC,sw DESC);CREATE INDEX IF NOT EXISTS i_lv ON players(lv);
+CREATE TABLE IF NOT EXISTS gangs(k TEXT PRIMARY KEY,rep INT,data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS market(id INTEGER PRIMARY KEY AUTOINCREMENT,seller TEXT,item TEXT,qty INT,price INT);
+CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY AUTOINCREMENT,g TEXT,n TEXT,t TEXT,ts INT);
+CREATE TABLE IF NOT EXISTS rewards(id INTEGER PRIMARY KEY AUTOINCREMENT,pk TEXT,data TEXT);CREATE INDEX IF NOT EXISTS i_rw ON rewards(pk);
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT);
+CREATE TABLE IF NOT EXISTS sessions(h TEXT PRIMARY KEY,pk TEXT,created INT,last INT);CREATE INDEX IF NOT EXISTS i_ses ON sessions(pk);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,ts INT,actor TEXT,action TEXT,target TEXT,detail TEXT);`);
+try{db.exec('ALTER TABLE players ADD COLUMN seen INT')}catch{}
+const stmts={};const S=sql=>stmts[sql]||(stmts[sql]=db.prepare(sql));
+const key=s=>String(s).toLowerCase(),clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+let UP=new Map(),UG=new Map();const RAW=new WeakMap();
+const P=k=>{k=key(k);if(UP.has(k))return UP.get(k);const r=S('SELECT data FROM players WHERE k=?').get(k);if(!r)return null;const p=JSON.parse(r.data);RAW.set(p,r.data);UP.set(k,p);ensure(p);return p};
+const G=k=>{if(!k)return null;k=key(k);if(UG.has(k))return UG.get(k);const r=S('SELECT data FROM gangs WHERE k=?').get(k);if(!r)return null;const g=JSON.parse(r.data);RAW.set(g,r.data);UG.set(k,g);return g};
+const delGang=k=>{UG.delete(k);S('DELETE FROM gangs WHERE k=?').run(k)};
+const putPlayer=(k,p)=>S('INSERT OR REPLACE INTO players(k,name,token,lv,xp,rep,sf,sw,sl,gang,data,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(k,p.name,null,p.lv,p.xp,p.rep||0,p.sf||0,p.sw||0,p.sl||0,p.gang||null,JSON.stringify(p),p.seen||0);
+const putGang=(k,g)=>S('INSERT OR REPLACE INTO gangs(k,rep,data) VALUES(?,?,?)').run(k,g.rep,JSON.stringify(g));
+const KV={war:null,lastWar:null,season:null,lastSeason:null,announce:null},KVC={};
+for(const r of S('SELECT k,v FROM kv').all()){KV[r.k]=JSON.parse(r.v);KVC[r.k]=r.v}
+function flush(){
+ for(const [k,p] of UP){if(JSON.stringify(p)!==RAW.get(p))putPlayer(k,p)}
+ for(const [k,g] of UG){if(JSON.stringify(g)!==RAW.get(g))putGang(k,g)}
+ for(const n in KV){const s=JSON.stringify(KV[n]);if(s!==KVC[n]){S('INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)').run(n,s);KVC[n]=s}}}
+function tx(fn){UP=new Map();UG=new Map();db.exec('BEGIN');
+ try{const r=fn();flush();db.exec('COMMIT');return r}
+ catch(e){db.exec('ROLLBACK');for(const n in KV)KV[n]=KVC[n]?JSON.parse(KVC[n]):null;throw e}}
+const audit=(actor,action,target,detail)=>S('INSERT INTO audit(ts,actor,action,target,detail) VALUES(?,?,?,?,?)').run(Date.now(),actor,action,target||'',detail||'');
+
+// ---- one-time import from the old data.json (v0.1-0.4) ----
+function migrate(){
+ const f=path.join(DATA_DIR,'data.json');if(!fs.existsSync(f)||S('SELECT COUNT(*) c FROM players').get().c>0)return;
+ const o=JSON.parse(fs.readFileSync(f,'utf8'));db.exec('BEGIN');
+ for(const [k,g] of Object.entries(o.gangs||{}))putGang(k,g);
+ for(const [k,p] of Object.entries(o.players||{})){delete p.token;putPlayer(k,p)}
+ for(const m of o.market||[])S('INSERT INTO market(seller,item,qty,price) VALUES(?,?,?,?)').run(m.seller,m.key,m.qty,m.price);
+ for(const c of o.chat||[])S('INSERT INTO chat(g,n,t,ts) VALUES(?,?,?,?)').run(c.g||null,c.n,c.t,c.ts);
+ for(const [pk,L] of Object.entries(o.rewards||{}))for(const r of L)S('INSERT INTO rewards(pk,data) VALUES(?,?)').run(pk,JSON.stringify({kind:r.kind||'war',label:r.label||`Gang War W${r.week} #${r.rank}`,gold:r.gold,core:r.core}));
+ for(const n of ['war','lastWar','season','lastSeason'])if(o[n])S('INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)').run(n,JSON.stringify(o[n]));
+ db.exec('COMMIT');fs.renameSync(f,f+'.migrated');
+ for(const r of S('SELECT k,v FROM kv').all()){KV[r.k]=JSON.parse(r.v);KVC[r.k]=r.v}
+ console.log('Migrated data.json ->',DB_PATH)}
+migrate();
+
+// ================= backups =================
+const stamp=()=>new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
+function listBackups(){if(!fs.existsSync(BACKUP_DIR))return[];
+ return fs.readdirSync(BACKUP_DIR).filter(f=>/^cyber-[\w-]+\.db$/.test(f)).map(f=>{const s=fs.statSync(path.join(BACKUP_DIR,f));return{name:f,size:s.size,ts:s.mtimeMs}}).sort((a,b)=>b.ts-a.ts)}
+function backupNow(tag){ // must be called outside a transaction
+ fs.mkdirSync(BACKUP_DIR,{recursive:true,mode:0o700});
+ const name=`cyber-${stamp()}${tag?'-'+tag:''}.db`,file=path.join(BACKUP_DIR,name);
+ db.exec(`VACUUM INTO '${file.replace(/'/g,"''")}'`);try{fs.chmodSync(file,0o600)}catch{}
+ listBackups().slice(BACKUP_KEEP).forEach(b=>{try{fs.unlinkSync(path.join(BACKUP_DIR,b.name))}catch{}});
+ return name}
+function autoBackup(){try{const l=listBackups();if(!l.length||Date.now()-l[0].ts>=BACKUP_HOURS*3600e3)backupNow('auto')}catch(e){console.error('backup failed',e.message)}}
+
+// ================= game data =================
+const TICK=20000,MAX_ENERGY=100,AFK_CAP_MIN=480,GANG_COST=500,GANG_MAX=20,PVP_COST=15,REV_COST=8;
+const PVP_DAY_MAX=25,PVP_PER_TARGET_DAY=3,HITS_PER_HOUR=3,SHIELD_MS=180000,GEAR_PVP=.3;
+const WAR_MIN_MEMBERS=3,WAR_MIN_POINTS=10,WAR_MEMBER_CAP=60,WAR_MIN_CONTRIB=3;
+const WAR_PRIZES=[{bank:3000,rep:20,gold:500,core:5},{bank:1500,rep:10,gold:250,core:3},{bank:800,rep:5,gold:100,core:1}];
+const TIERS=[{n:'Initiate 新',min:0,gold:0,core:0},{n:'Runner 客',min:100,gold:100,core:0},{n:'Samurai 武',min:250,gold:250,core:1},{n:'Warlord 将',min:500,gold:500,core:2},{n:'Dragon 龙',min:900,gold:900,core:3},{n:'Emperor 帝',min:1500,gold:1500,core:5}];
+const RANK_PRIZES=[{gold:2000,core:10,title:'Champion'},{gold:1000,core:6,title:'Runner-up'},{gold:500,core:4}];
+const TOP10_PRIZE={gold:250,core:2};
+const tierIdx=rep=>{let i=0;TIERS.forEach((t,j)=>{if(rep>=t.min)i=j});return i},tierOf=rep=>TIERS[tierIdx(rep)];
+const ITEMS={
+ tea:{n:'Nano-Tea',type:'use',heal:60,price:15},tea2:{n:'Nano-Tea+',type:'use',heal:150,price:40},stim:{n:'Overclock Stim',type:'use',energy:30,price:60},
+ w1:{n:'Plasma Katana',type:'weapon',v:6,price:80},w2:{n:'Neural Brush Staff',type:'weapon',v:12,price:200},w3:{n:'Dragon Vein Blade',type:'weapon',v:25,price:600},
+ a1:{n:'Carbon Hanfu',type:'armor',v:4,price:70},a2:{n:'Holo Silk Robe',type:'armor',v:9,price:180},a3:{n:'Mandate Exo-Armor',type:'armor',v:18,price:550},
+ wc1:{n:'Scrap Cutter',type:'weapon',v:10,price:120},wc2:{n:'Jade Pulse Blade',type:'weapon',v:20,price:400},
+ ac1:{n:'Circuit Weave Vest',type:'armor',v:8,price:100},ac2:{n:'Jade Aegis',type:'armor',v:15,price:380},
+ scrap:{n:'Circuit Scrap',type:'junk',price:6},core:{n:'Jade Core',type:'junk',price:40}};
+const SHOP=['tea','w1','w2','w3','a1','a2','a3'];
+const RECIPES={tea2:{scrap:3,gold:10},stim:{core:2,scrap:5},wc1:{scrap:8,core:1,gold:50},ac1:{scrap:10,gold:40},wc2:{core:3,scrap:10,gold:150},ac2:{core:4,scrap:8,gold:200}};
+const MOBS=[
+ {n:'Rogue Drone',lv:1,hp:40,atk:8,def:1,xp:12,g:[6,12]},{n:'Jiangshi.exe',lv:3,hp:70,atk:12,def:3,xp:22,g:[10,20]},
+ {n:'Corp Samurai',lv:6,hp:120,atk:20,def:6,xp:40,g:[20,36]},{n:'Neon Oni',lv:10,hp:220,atk:34,def:10,xp:80,g:[40,70]},
+ {n:'Emperor AI Fragment',lv:15,hp:420,atk:55,def:18,xp:160,g:[90,150]}];
+const ri=(a,b)=>Math.floor(a+Math.random()*(b-a+1));
+const maxhp=p=>100+p.lv*15,gear=(p,s)=>p[s]?ITEMS[p[s]].v:0;
+const gangOf=p=>G(p.gang),gbonus=p=>{const g=gangOf(p);return g?g.level*2:0};
+const atk=p=>8+p.lv*2+gear(p,'wep')+gbonus(p),def=p=>2+p.lv+gear(p,'arm')+gbonus(p);
+const pAtk=p=>8+p.lv*2+Math.floor((gear(p,'wep')+gbonus(p))*GEAR_PVP),pDef=p=>2+p.lv+Math.floor((gear(p,'arm')+gbonus(p))*GEAR_PVP);
+const mitig=d=>60/(60+d);
+
+const weekId=(now=Date.now())=>Math.floor((Math.floor((now+TZ*3600e3)/864e5)+3)/7);
+const weekEnd=id=>((id+1)*7-3)*864e5-TZ*3600e3;
+const seasonId=(now=Date.now())=>Math.floor(weekId(now)/SEASON_WEEKS);
+const seasonEnd=id=>weekEnd(id*SEASON_WEEKS+SEASON_WEEKS-1);
+const dayKey=()=>new Date(Date.now()+TZ*3600e3).toISOString().slice(0,10);
+const reward=(pk,r)=>S('INSERT INTO rewards(pk,data) VALUES(?,?)').run(pk,JSON.stringify(r));
+const pending=pk=>S('SELECT data FROM rewards WHERE pk=?').all(pk).map(r=>JSON.parse(r.data));
+
+function rollWar(){
+ const cur=weekId();
+ if(!KV.war){KV.war={week:cur,scores:{},members:{}};return}
+ if(KV.war.week===cur)return;
+ const prev=KV.war,ranked=Object.entries(prev.scores).filter(([k,s])=>s>=WAR_MIN_POINTS&&G(k)&&G(k).members.length>=WAR_MIN_MEMBERS).sort((a,b)=>b[1]-a[1]).slice(0,3);
+ const top=[];
+ ranked.forEach(([k,s],i)=>{const g=G(k),pr=WAR_PRIZES[i];g.bank+=pr.bank;g.rep+=pr.rep;top.push({rank:i+1,name:g.name,points:s});
+  const contrib=prev.members[k]||{};let mvp=null,best=0;
+  for(const [pk,pts] of Object.entries(contrib)){if(pts<WAR_MIN_CONTRIB||!P(pk))continue;
+   reward(pk,{kind:'war',label:`Gang War W${prev.week} #${i+1} (${g.name})`,gold:pr.gold,core:pr.core});if(pts>best){best=pts;mvp=pk}}
+  if(i===0&&mvp)P(mvp).titles.push('War MVP W'+prev.week)});
+ KV.lastWar={week:prev.week,top};KV.war={week:cur,scores:{},members:{}};
+}
+function rollSeason(){
+ const cur=seasonId();
+ if(!KV.season){KV.season={id:cur,no:1};return}
+ if(KV.season.id===cur)return;
+ const no=KV.season.no,all=S('SELECT k FROM players').all().map(r=>P(r.k));
+ const q=all.filter(p=>p.sf>=MIN_FIGHTS).sort((a,b)=>b.rep-a.rep||b.sw-a.sw),top=[];
+ q.forEach((p,i)=>{const pk=key(p.name),t=tierOf(p.rep);
+  if(t.gold||t.core)reward(pk,{kind:'season',label:`Season ${no} tier: ${t.n}`,gold:t.gold,core:t.core});
+  const rp=RANK_PRIZES[i]||(i<10?TOP10_PRIZE:null);
+  if(rp){reward(pk,{kind:'season',label:`Season ${no} rank #${i+1}`,gold:rp.gold,core:rp.core});if(rp.title)p.titles.push(`Season ${no} ${rp.title}`)}
+  p.career.push({season:no,rank:i+1,rep:p.rep,tier:t.n});if(i<10)top.push({rank:i+1,name:p.name,rep:p.rep,tier:t.n})});
+ all.forEach(p=>{p.rep=Math.floor(p.rep*CARRY);p.sf=0;p.sw=0;p.sl=0});
+ KV.lastSeason={no,top,players:q.length};KV.season={id:cur,no:no+1};
+}
+const rollover=()=>{rollWar();rollSeason()};
+// take a backup BEFORE a week/season rollover happens (VACUUM INTO cannot run inside a transaction)
+function preRoll(){if((KV.war&&KV.war.week!==weekId())||(KV.season&&KV.season.id!==seasonId())){try{backupNow('pre-roll')}catch(e){console.error('pre-roll backup failed',e.message)}}}
+
+function ensure(p){p.rep=p.rep||0;p.pw=p.pw||0;p.pl=p.pl||0;p.sf=p.sf||0;p.sw=p.sw||0;p.sl=p.sl||0;p.career=p.career||[];p.gang=p.gang&&G(p.gang)?p.gang:null;p.notes=p.notes||[];p.cd=p.cd||{};p.shield=p.shield||0;p.hits=p.hits||[];p.rev=p.rev||{};p.titles=p.titles||[];p.day=p.day||{d:'',n:0,per:{}};p.gangSince=p.gangSince||0;delete p.token;return p}
+function refresh(p){const now=Date.now(),t=Math.floor((now-p.ts)/TICK);
+ if(t>0){p.energy=Math.min(MAX_ENERGY,p.energy+t);p.hp=Math.min(maxhp(p),p.hp+Math.ceil(maxhp(p)*.02)*t);p.ts+=t*TICK}
+ if(p.energy>=MAX_ENERGY)p.ts=now}
+function addItem(p,k,q=1){p.inv[k]=(p.inv[k]||0)+q;if(p.inv[k]<=0)delete p.inv[k]}
+function levelUp(p,msgs){while(p.xp>=p.lv*50){p.xp-=p.lv*50;p.lv++;p.hp=maxhp(p);msgs.push('LEVEL UP! You are now Lv'+p.lv)}}
+function note(p,t){p.notes.push({t,ts:Date.now()});p.notes=p.notes.slice(-10)}
+function gview(g){return{name:g.name,leader:g.leader,level:g.level,bank:g.bank,rep:g.rep,members:g.members.map(m=>(P(m)||{}).name||m),upcost:1000*g.level}}
+function view(p){refresh(p);const g=gangOf(p),ti=tierIdx(p.rep),t=TIERS[ti],nx=TIERS[ti+1];
+ return{name:p.name,admin:!!p.admin,hasRecovery:!!p.rec,sessions:S('SELECT COUNT(*) c FROM sessions WHERE pk=?').get(key(p.name)).c,muted:(p.mute||0)>Date.now(),title:p.titles[p.titles.length-1]||null,lv:p.lv,xp:p.xp,need:p.lv*50,hp:p.hp,maxhp:maxhp(p),energy:p.energy,maxenergy:MAX_ENERGY,gold:p.gold,atk:atk(p),def:def(p),pvpAtk:pAtk(p),pvpDef:pDef(p),wep:p.wep,arm:p.arm,inv:p.inv,afk:p.afk,wins:p.wins,rep:p.rep,tier:t.n,nextTier:nx?{n:nx.n,min:nx.min}:null,sf:p.sf,sw:p.sw,sl:p.sl,pw:p.pw,pl:p.pl,career:p.career.slice(-5),shield:p.shield,notes:p.notes,gang:g?gview(g):null,items:ITEMS}}
+
+// ================= account security =================
+const scrypt=(pw,salt)=>crypto.scryptSync(pw,salt,32);
+const hashPw=(pw,salt)=>scrypt(pw,salt).toString('hex');
+function checkHash(pw,salt,hex){const a=scrypt(String(pw),salt),b=Buffer.from(hex||'','hex');return b.length===a.length&&crypto.timingSafeEqual(a,b)}
+const verifyPw=(p,pw)=>checkHash(pw,p.salt,p.hash);
+const sha=s=>crypto.createHash('sha256').update(s).digest('hex');
+const RESERVED=['admin','administrator','system','mod','moderator','gm','support','staff','root','server'];
+const WEAK=['password','12345678','123456789','qwertyui','11111111','abcd1234','password1','iloveyou','00000000','admin123'];
+function checkPw(pw,name){pw=String(pw||'');if(pw.length<8)throw'Password must be at least 8 characters.';if(pw.length>128)throw'Password too long.';
+ if(WEAK.includes(pw.toLowerCase())||pw.toLowerCase().includes(String(name).toLowerCase())&&name.length>=3)throw'Password is too easy to guess.';if(/^(.)\1+$/.test(pw))throw'Password is too easy to guess.'}
+const ALPHA='ABCDEFGHJKMNPQRSTVWXYZ23456789';
+const newRecovery=()=>Array.from({length:4},()=>Array.from({length:4},()=>ALPHA[crypto.randomInt(ALPHA.length)]).join('')).join('-');
+const normRec=c=>String(c||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+function setRecovery(p){const code=newRecovery(),salt=crypto.randomBytes(16).toString('hex');p.rec={salt,hash:hashPw(normRec(code),salt)};return code}
+function newSession(pk){const token=crypto.randomBytes(32).toString('hex'),now=Date.now();
+ S('INSERT INTO sessions(h,pk,created,last) VALUES(?,?,?,?)').run(sha(token),pk,now,now);
+ const old=S('SELECT h FROM sessions WHERE pk=? ORDER BY last DESC').all(pk).slice(MAX_SESSIONS);old.forEach(r=>S('DELETE FROM sessions WHERE h=?').run(r.h));return token}
+function sessionPlayer(token){if(!token)return null;const h=sha(token),r=S('SELECT pk,last FROM sessions WHERE h=?').get(h),now=Date.now();if(!r)return null;
+ if(now-r.last>SESSION_DAYS*864e5){S('DELETE FROM sessions WHERE h=?').run(h);return null}
+ if(now-r.last>600e3)S('UPDATE sessions SET last=? WHERE h=?').run(now,h);return P(r.pk)}
+// login/recovery throttling (in memory): 5 failures per name+IP => 15 min lock; 20 per IP => 15 min lock
+const fails=new Map();
+function throttle(k,max){const f=fails.get(k);if(f&&f.until>Date.now())throw`Too many attempts. Try again in ${Math.ceil((f.until-Date.now())/60000)} min.`}
+function failed(k,max){const f=fails.get(k)||{n:0,first:Date.now(),until:0};if(Date.now()-f.first>900e3){f.n=0;f.first=Date.now()}f.n++;if(f.n>=max){f.until=Date.now()+900e3;f.n=0}fails.set(k,f)}
+const regLog=new Map();
+setInterval(()=>{const n=Date.now();for(const [k,f] of fails)if(f.until<n&&n-f.first>900e3)fails.delete(k);for(const [k,v] of regLog)if(!v.some(t=>n-t<3600e3))regLog.delete(k)},600e3).unref();
+
+// ---- tier matchmaking ----
+function repRange(ti,g){const lo=TIERS[Math.max(0,ti-g)].min,hi=ti+g+1>=TIERS.length?1e9:TIERS[ti+g+1].min-1;return[lo,hi]}
+function poolArgs(p,g){const[lo,hi]=repRange(tierIdx(p.rep),g);return[key(p.name),p.lv-5,p.lv+5,lo,hi,p.gang||'\u0000']}
+const POOL_WHERE=`FROM players WHERE k!=? AND lv BETWEEN ? AND ? AND rep BETWEEN ? AND ? AND COALESCE(gang,'')!=? AND COALESCE(json_extract(data,'$.ban.until'),-1)=-1`;
+function allowedGap(p){for(const g of [1,2,3]){if(S('SELECT COUNT(*) c '+POOL_WHERE).get(...poolArgs(p,g)).c>=MM_MIN_POOL)return g}return 5}
+function arenaRows(p,g){return S('SELECT k '+POOL_WHERE+' ORDER BY ABS(rep-?),RANDOM() LIMIT 15').all(...poolArgs(p,g),p.rep).map(r=>P(r.k))}
+const repGain=(gap,tg)=>clamp(10+3*gap+5*tg,2,30),repLoss=(gap,tg)=>clamp(5-gap-2*tg,1,12);
+
+function odds(a,t){const hpA=Math.max(a.hp,1),hpT=Math.max(t.hp,Math.floor(maxhp(t)*.5));
+ const dA=pAtk(a)*mitig(pDef(t)),dT=pAtk(t)*mitig(pDef(a));const r=(hpA/dT)/(hpT/dA);
+ return r>=1.3?'Easy':r>=.85?'Even':r>=.6?'Hard':'Very hard'}
+function duel(a,b,bhp){
+ const L=[];let ah=a.hp,bh=bhp,r=0,aTurn=Math.random()<.5;const aa=pAtk(a),ad=pDef(a),ba=pAtk(b),bd=pDef(b);
+ L.push(aTurn?`${a.name} strikes first.`:`${b.name} strikes first.`);
+ while(ah>0&&bh>0&&r++<80){
+  if(aTurn){let d=Math.max(1,Math.round(aa*(.75+Math.random()*.5)*mitig(bd)));if(Math.random()<.08)d=Math.round(d*1.6);bh-=d;L.push(`${a.name} hits ${b.name} for ${d}.`)}
+  else{let e=Math.max(1,Math.round(ba*(.75+Math.random()*.5)*mitig(ad)));if(Math.random()<.08)e=Math.round(e*1.6);ah-=e;L.push(`${b.name} hits ${a.name} for ${e}.`)}
+  aTurn=!aTurn}
+ const win=bh<=0||(ah>0&&ah/maxhp(a)>bh/maxhp(b));return{log:L,win,ahp:Math.max(1,ah)}}
+function warScore(p,t,gm){
+ const g=gangOf(p);if(!g||!KV.war)return 0;if(Date.now()-p.gangSince<JOIN_H*3600e3)return -1;
+ let pts=gangOf(t)?(gm>1?4:gm<1?1:3):1;const m=KV.war.members[p.gang]=KV.war.members[p.gang]||{},pk=key(p.name);
+ pts=Math.min(pts,WAR_MEMBER_CAP-(m[pk]||0));if(pts<=0)return 0;
+ m[pk]=(m[pk]||0)+pts;KV.war.scores[p.gang]=(KV.war.scores[p.gang]||0)+pts;return pts}
+const isBanned=p=>{if(!p.ban)return false;if(p.ban.until===0||p.ban.until>Date.now())return true;delete p.ban;return false};
+
+const A={
+ hunt(p,b){
+  const idx=clamp(+b.mob|0,0,MOBS.length-1),m0=MOBS[idx];if(m0.lv>p.lv+2)throw'Too strong! Need Lv'+(m0.lv-2);
+  if(p.afk)throw'You are busy with an AFK task.';if(p.energy<10)throw'Not enough energy (10).';if(p.hp<maxhp(p)*.2)throw'HP too low. Heal or rest.';
+  p.energy-=10;const m={...m0},L=[`You encounter ${m.n} (HP ${m.hp}).`];
+  while(m.hp>0&&p.hp>0){
+   let d=Math.max(1,Math.round(atk(p)*(.85+Math.random()*.3)-m.def/2));const c=Math.random()<.08;if(c)d=Math.round(d*1.6);m.hp-=d;L.push(`You hit for ${d}${c?' (CRIT)':''}.`);if(m.hp<=0)break;
+   const e=Math.max(1,Math.round(m.atk*(.85+Math.random()*.3)-def(p)/2));p.hp=Math.max(0,p.hp-e);L.push(`${m.n} hits you for ${e}.`)}
+  if(p.hp<=0){p.hp=1;const lost=Math.floor(p.gold*.1);p.gold-=lost;L.push(`You were defeated and lost ${lost} gold.`);return{log:L}}
+  const g=ri(...m.g);p.gold+=g;p.xp+=m.xp;p.wins++;L.push(`Victory! +${m.xp} XP, +${g} gold.`);
+  if(Math.random()<.5){const q=ri(1,2);addItem(p,'scrap',q);L.push(`Drop: ${q}x Circuit Scrap`)}
+  if(Math.random()<.08+idx*.04){addItem(p,'core');L.push('Rare drop: Jade Core!')}
+  levelUp(p,L);return{log:L}},
+ afk_start(p){if(p.afk)throw'Already on a task.';p.afk={start:Date.now()};return{}},
+ afk_claim(p){
+  if(!p.afk)throw'No active task.';const mins=Math.min(AFK_CAP_MIN,Math.floor((Date.now()-p.afk.start)/60000));p.afk=null;
+  const g=Math.round(mins*(1+p.lv*.5)),x=Math.round(mins*(1+p.lv*.3)),L=[`Task ended after ${mins} min: +${g} gold, +${x} XP.`];
+  p.gold+=g;p.xp+=x;const s=Math.floor(mins/10),c=Math.floor(mins/60);if(s){addItem(p,'scrap',s);L.push(`Found ${s}x Circuit Scrap.`)}if(c){addItem(p,'core',c);L.push(`Found ${c}x Jade Core.`)}
+  levelUp(p,L);return{log:L}},
+ buy(p,b){const k=b.key,it=ITEMS[k];if(!SHOP.includes(k))throw'Not sold here.';if(p.gold<it.price)throw'Not enough gold.';p.gold-=it.price;addItem(p,k);return{log:['Bought '+it.n]}},
+ sell(p,b){const it=ITEMS[b.key];if(!it||!p.inv[b.key])throw'No such item.';addItem(p,b.key,-1);p.gold+=Math.floor(it.price/2);return{log:['Sold '+it.n+' for '+Math.floor(it.price/2)]}},
+ equip(p,b){const it=ITEMS[b.key];if(!it||!p.inv[b.key])throw'No such item.';if(it.type==='weapon'){if(p.wep)addItem(p,p.wep);p.wep=b.key}else if(it.type==='armor'){if(p.arm)addItem(p,p.arm);p.arm=b.key}else throw'Cannot equip.';addItem(p,b.key,-1);return{log:['Equipped '+it.n]}},
+ use(p,b){const it=ITEMS[b.key];if(!it||it.type!=='use'||!p.inv[b.key])throw'Cannot use.';addItem(p,b.key,-1);
+  if(it.heal)p.hp=Math.min(maxhp(p),p.hp+it.heal);if(it.energy)p.energy=Math.min(MAX_ENERGY,p.energy+it.energy);return{log:['Used '+it.n]}},
+ craft(p,b){const r=RECIPES[b.key];if(!r)throw'Unknown recipe.';
+  for(const k in r){if(k==='gold'?p.gold<r[k]:(p.inv[k]||0)<r[k])throw'Missing materials.'}
+  for(const k in r){if(k==='gold')p.gold-=r[k];else addItem(p,k,-r[k])}addItem(p,b.key);return{log:['Crafted '+ITEMS[b.key].n+'!']}},
+ market_list(p,b){const q=Math.max(1,b.qty|0),pr=Math.floor(b.price);if(!ITEMS[b.key]||(p.inv[b.key]||0)<q)throw'Not enough items.';if(!(pr>0&&pr<=1e9))throw'Bad price.';
+  addItem(p,b.key,-q);S('INSERT INTO market(seller,item,qty,price) VALUES(?,?,?,?)').run(p.name,b.key,q,pr);return{log:['Listed on market.']}},
+ market_buy(p,b){const m=S('SELECT * FROM market WHERE id=?').get(b.id|0);if(!m)throw'Listing gone.';if(m.seller===p.name)throw'Your own listing.';
+  const cost=m.price*m.qty;if(p.gold<cost)throw'Not enough gold.';p.gold-=cost;addItem(p,m.item,m.qty);const s=P(m.seller);if(s)s.gold+=Math.floor(cost*.95);S('DELETE FROM market WHERE id=?').run(m.id);return{log:['Bought from market (5% tax to seller).']}},
+ market_cancel(p,b){const m=S('SELECT * FROM market WHERE id=? AND seller=?').get(b.id|0,p.name);if(!m)throw'Not found.';addItem(p,m.item,m.qty);S('DELETE FROM market WHERE id=?').run(m.id);return{log:['Listing cancelled.']}},
+ chat(p,b){if((p.mute||0)>Date.now())throw'You are muted.';const t=String(b.msg||'').slice(0,200).trim();if(!t)throw'Empty.';const g=b.ch==='gang'?p.gang:null;if(b.ch==='gang'&&!g)throw'You have no gang.';
+  S('INSERT INTO chat(g,n,t,ts) VALUES(?,?,?,?)').run(g,p.name,t,Date.now());S('DELETE FROM chat WHERE id<(SELECT MAX(id) FROM chat)-500').run();return{}},
+ pvp(p,b){
+  const t=P(b.target);if(!t||t===p)throw'Invalid target.';if(isBanned(t))throw'Invalid target.';refresh(t);const now=Date.now(),tk=key(t.name);
+  const revenge=(p.rev[tk]||0)>now,cost=revenge?REV_COST:PVP_COST;
+  if(p.afk)throw'You are busy with an AFK task.';if(p.energy<cost)throw`Need ${cost} energy.`;if(p.hp<maxhp(p)*.3)throw'HP too low (need 30%).';
+  if(Math.abs(t.lv-p.lv)>5)throw'Target level is out of range (±5).';if(p.gang&&p.gang===t.gang)throw'Cannot attack gang mate.';
+  const tg=tierIdx(t.rep)-tierIdx(p.rep),mg=allowedGap(p);
+  if(Math.abs(tg)>mg&&!revenge)throw`Target tier is too far from yours (matchmaking: ±${mg} tier${mg>1?'s':''}).`;
+  if(t.shield>now)throw'Target is under protection.';if((p.cd[tk]||0)>now)throw'You attacked this player recently (5 min cooldown).';
+  t.hits=t.hits.filter(x=>now-x<3600e3);if(t.hits.length>=HITS_PER_HOUR)throw'Target was attacked too often this hour.';
+  const dk=dayKey();if(p.day.d!==dk)p.day={d:dk,n:0,per:{}};
+  if(p.day.n>=PVP_DAY_MAX)throw`Daily PvP limit reached (${PVP_DAY_MAX}).`;if((p.day.per[tk]||0)>=PVP_PER_TARGET_DAY)throw`Max ${PVP_PER_TARGET_DAY} attacks per target per day.`;
+  p.energy-=cost;p.cd[tk]=now+300000;p.day.n++;p.day.per[tk]=(p.day.per[tk]||0)+1;p.sf++;if(revenge)delete p.rev[tk];
+  const gap=t.lv-p.lv,gm=gap<-2?.25:gap>2?1.25:1;
+  const r=duel(p,t,Math.max(t.hp,Math.floor(maxhp(t)*.5))),L=r.log.slice(-8);p.hp=r.ahp;
+  if(revenge)L.push('Revenge match! Lower energy cost.');
+  if(r.win){
+   const cap=30+t.lv*10,steal=Math.floor(Math.min(Math.floor(t.gold*.03),cap)*gm*(revenge?1.5:1));t.gold-=steal;p.gold+=steal;
+   const rep=repGain(gap,tg);p.rep+=rep;t.rep=Math.max(0,t.rep-3);p.pw++;t.pl++;p.sw++;t.sl++;t.shield=now+SHIELD_MS;t.hits.push(now);t.rev[key(p.name)]=now+864e5;
+   const xp=Math.round((15+t.lv*3)*gm);p.xp+=xp;L.push(`VICTORY over ${t.name}! +${steal} gold, +${xp} XP, +${rep} rep.`);if(gm<1)L.push('(Reduced rewards: target is much lower level.)');
+   note(t,`${p.name} (Lv${p.lv}) defeated you and took ${steal} gold. You may take revenge for 24h at half energy.`);
+   const pg=gangOf(p),tgg=gangOf(t);if(pg&&tgg&&pg!==tgg)pg.rep++;
+   const w=warScore(p,t,gm);if(w>0)L.push(`Gang war: +${w} points for ${pg.name}.`);else if(w<0)L.push(`Gang war: you can score ${JOIN_H}h after joining your gang.`);
+   levelUp(p,L)}
+  else{const loss=repLoss(gap,tg);p.rep=Math.max(0,p.rep-loss);p.pl++;p.sl++;t.pw++;t.sw++;L.push(`DEFEAT. ${t.name} wins. -${loss} rep.`);note(t,`${p.name} (Lv${p.lv}) attacked you but lost.`)}
+  return{log:L}},
+ gang_create(p,b){const n=String(b.name||'').trim();if(p.gang)throw'Already in a gang.';if(!/^[A-Za-z0-9_ ]{3,16}$/.test(n))throw'Gang name: 3-16 letters/numbers.';
+  if(G(n))throw'Gang name taken.';if(p.gold<GANG_COST)throw`Need ${GANG_COST} gold.`;p.gold-=GANG_COST;
+  const g={name:n,leader:p.name,members:[p.name],bank:0,level:1,rep:0,created:Date.now()};UG.set(key(n),g);p.gang=key(n);p.gangSince=Date.now();return{log:['Gang "'+n+'" founded!']}},
+ gang_join(p,b){if(p.gang)throw'Already in a gang.';const g=G(b.name);if(!g)throw'Gang not found.';if(g.members.length>=GANG_MAX)throw'Gang is full.';g.members.push(p.name);p.gang=key(g.name);p.gangSince=Date.now();return{log:['Joined '+g.name]}},
+ gang_leave(p){const g=gangOf(p);if(!g)throw'No gang.';
+  if(g.leader===p.name){if(g.members.length>1)throw'Leader must kick everyone or transfer leadership first.';delGang(p.gang)}else g.members=g.members.filter(m=>m!==p.name);
+  p.gang=null;return{log:['You left the gang.']}},
+ gang_deposit(p,b){const g=gangOf(p);if(!g)throw'No gang.';const a=Math.floor(b.amount);if(!(a>0)||a>p.gold)throw'Invalid amount.';p.gold-=a;g.bank+=a;return{log:['Deposited '+a+'g to gang bank.']}},
+ gang_withdraw(p,b){const g=gangOf(p);if(!g||g.leader!==p.name)throw'Leader only.';const a=Math.floor(b.amount);if(!(a>0)||a>g.bank)throw'Invalid amount.';g.bank-=a;p.gold+=a;return{log:['Withdrew '+a+'g.']}},
+ gang_upgrade(p){const g=gangOf(p);if(!g||g.leader!==p.name)throw'Leader only.';if(g.level>=10)throw'Max level.';const c=1000*g.level;if(g.bank<c)throw`Gang bank needs ${c}g.`;g.bank-=c;g.level++;return{log:[`Gang upgraded to Lv${g.level}! All members: +${g.level*2} ATK/DEF.`]}},
+ gang_kick(p,b){const g=gangOf(p);if(!g||g.leader!==p.name)throw'Leader only.';const t=P(b.name);if(!t||t.gang!==p.gang||t===p)throw'Invalid member.';g.members=g.members.filter(m=>m!==t.name);t.gang=null;note(t,'You were kicked from '+g.name);return{log:['Kicked '+t.name]}},
+ gang_transfer(p,b){const g=gangOf(p);if(!g||g.leader!==p.name)throw'Leader only.';const t=P(b.name);if(!t||t.gang!==p.gang||t===p)throw'Invalid member.';g.leader=t.name;return{log:['Leadership passed to '+t.name]}},
+ claim(p){const k=key(p.name),R=pending(k);if(!R.length)throw'No rewards to claim.';let g=0,c=0;R.forEach(r=>{g+=r.gold;c+=r.core});
+  p.gold+=g;addItem(p,'core',c);S('DELETE FROM rewards WHERE pk=?').run(k);return{log:[`Rewards claimed (${R.length}): +${g} gold, +${c} Jade Core.`]}}
+};
+A.war_claim=A.claim;
+
+// ---- account actions (need a logged-in session) ----
+const ACC={
+ change_password(p,b,ctx){if(!verifyPw(p,b.old))throw'Current password is wrong.';checkPw(b.new,p.name);
+  p.salt=crypto.randomBytes(16).toString('hex');p.hash=hashPw(b.new,p.salt);
+  S('DELETE FROM sessions WHERE pk=? AND h!=?').run(key(p.name),ctx.h);audit(p.name,'change_password',p.name,'other sessions revoked');return{log:['Password changed. Other devices were logged out.']}},
+ new_recovery(p,b){if(!verifyPw(p,b.password))throw'Password is wrong.';const code=setRecovery(p);audit(p.name,'new_recovery',p.name);return{recovery:code}},
+ logout_all(p,b,ctx){S('DELETE FROM sessions WHERE pk=?').run(key(p.name));audit(p.name,'logout_all',p.name);return{clear:true}}
+};
+
+// ---- admin actions ----
+const dur=h=>h>0?Date.now()+h*3600e3:0;
+const ADM={
+ overview(p){
+  const day=Date.now()-864e5;
+  const stats={players:S('SELECT COUNT(*) c FROM players').get().c,active24h:S('SELECT COUNT(*) c FROM players WHERE seen>?').get(day).c,
+   gold:S("SELECT COALESCE(SUM(json_extract(data,'$.gold')),0) s FROM players").get().s,gangs:S('SELECT COUNT(*) c FROM gangs').get().c,
+   listings:S('SELECT COUNT(*) c FROM market').get().c,banned:S("SELECT COUNT(*) c FROM players WHERE json_extract(data,'$.ban') IS NOT NULL").get().c,
+   sessions:S('SELECT COUNT(*) c FROM sessions').get().c,dbMB:+(fs.statSync(DB_PATH).size/1048576).toFixed(2),season:KV.season,week:KV.war&&KV.war.week};
+  return{stats,backups:listBackups(),audit:S('SELECT ts,actor,action,target,detail FROM audit ORDER BY id DESC LIMIT 30').all(),announce:KV.announce}},
+ search(p,b){const q='%'+String(b.q||'').replace(/[%_]/g,'')+'%';
+  return{players:S('SELECT k FROM players WHERE name LIKE ? ORDER BY seen DESC LIMIT 20').all(q).map(r=>{const x=P(r.k);return{name:x.name,lv:x.lv,rep:x.rep,gold:x.gold,gang:x.gang,admin:!!x.admin,seen:x.seen||0,banned:isBanned(x)?(x.ban.until||0):null,reason:x.ban&&x.ban.reason,muted:(x.mute||0)>Date.now()}})}},
+ ban(p,b){const t=target(p,b.name);t.ban={until:dur(+b.hours||0),reason:String(b.reason||'').slice(0,100)};S('DELETE FROM sessions WHERE pk=?').run(key(t.name));audit(p.name,'ban',t.name,`${+b.hours||0}h ${t.ban.reason}`);return{ok:`Banned ${t.name}`}},
+ unban(p,b){const t=target(p,b.name);delete t.ban;audit(p.name,'unban',t.name);return{ok:`Unbanned ${t.name}`}},
+ mute(p,b){const t=target(p,b.name);t.mute=dur(+b.hours||24);audit(p.name,'mute',t.name,`${+b.hours||24}h`);return{ok:`Muted ${t.name}`}},
+ unmute(p,b){const t=target(p,b.name);t.mute=0;audit(p.name,'unmute',t.name);return{ok:`Unmuted ${t.name}`}},
+ reset_pw(p,b){const t=target(p,b.name);checkPw(b.password,t.name);t.salt=crypto.randomBytes(16).toString('hex');t.hash=hashPw(b.password,t.salt);S('DELETE FROM sessions WHERE pk=?').run(key(t.name));audit(p.name,'reset_pw',t.name);return{ok:`Password reset for ${t.name}; tell them to change it.`}},
+ revoke(p,b){const t=target(p,b.name);S('DELETE FROM sessions WHERE pk=?').run(key(t.name));audit(p.name,'revoke_sessions',t.name);return{ok:`Logged out ${t.name} everywhere`}},
+ grant_gold(p,b){const t=target(p,b.name,true),a=Math.floor(+b.amount);if(!(Math.abs(a)>0&&Math.abs(a)<=1e6))throw'Amount must be between -1,000,000 and 1,000,000.';t.gold=Math.max(0,t.gold+a);audit(p.name,'grant_gold',t.name,`${a} ${String(b.reason||'').slice(0,100)}`);return{ok:`${a>0?'+':''}${a} gold for ${t.name}`}},
+ announce(p,b){const t=String(b.text||'').trim().slice(0,200);KV.announce=t?{text:t,ts:Date.now(),by:p.name}:null;audit(p.name,'announce','',t);return{ok:t?'Announcement set':'Announcement cleared'}}
+};
+function target(admin,name,allowAdmin){const t=P(name);if(!t)throw'Player not found.';if(t.admin&&!allowAdmin&&t!==admin)throw'Cannot do this to another admin.';if(t===admin&&!allowAdmin)throw'Cannot do this to yourself.';return t}
+
+function warView(p){const w=KV.war,now=Date.now(),mine=p.gang&&w.members[p.gang]?w.members[p.gang][key(p.name)]||0:0;
+ return{week:w.week,endsIn:Math.max(0,weekEnd(w.week)-now),prizes:WAR_PRIZES,minMembers:WAR_MIN_MEMBERS,minPoints:WAR_MIN_POINTS,memberCap:WAR_MEMBER_CAP,
+  standings:Object.entries(w.scores).filter(([k])=>G(k)).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([k,s])=>({name:G(k).name,points:s,members:G(k).members.length,ok:s>=WAR_MIN_POINTS&&G(k).members.length>=WAR_MIN_MEMBERS})),
+  mine,myGangPoints:p.gang?w.scores[p.gang]||0:0,last:KV.lastWar,joinWait:p.gang?Math.max(0,JOIN_H*3600e3-(now-p.gangSince)):0}}
+function seasonView(p){
+ const board=S('SELECT k FROM players WHERE sf>=? ORDER BY rep DESC,sw DESC LIMIT 20').all(MIN_FIGHTS).map(r=>P(r.k));
+ const qualified=S('SELECT COUNT(*) c FROM players WHERE sf>=?').get(MIN_FIGHTS).c;
+ const myRank=p.sf>=MIN_FIGHTS?S('SELECT COUNT(*) c FROM players WHERE sf>=? AND (rep>? OR (rep=? AND sw>?))').get(MIN_FIGHTS,p.rep,p.rep,p.sw).c+1:null;
+ return{no:KV.season.no,endsIn:Math.max(0,seasonEnd(KV.season.id)-Date.now()),weeks:SEASON_WEEKS,minFights:MIN_FIGHTS,carry:CARRY,tiers:TIERS,rankPrizes:RANK_PRIZES,top10:TOP10_PRIZE,
+  board:board.map((x,n)=>({rank:n+1,name:x.name,lv:x.lv,rep:x.rep,tier:tierOf(x.rep).n,w:x.sw,l:x.sl,gang:G(x.gang)?G(x.gang).name:null})),myRank,qualified,last:KV.lastSeason}}
+function stateView(p){
+ refresh(p);const me=view(p),mg=allowedGap(p),ti=tierIdx(p.rep),dk=dayKey();
+ const arena=arenaRows(p,mg).map(x=>{refresh(x);const k=key(x.name),tg=tierIdx(x.rep)-ti,gap=x.lv-p.lv;
+  return{name:x.name,lv:x.lv,tier:tierOf(x.rep).n,tg,gang:G(x.gang)?G(x.gang).name:null,odds:odds(p,x),win:repGain(gap,tg),lose:repLoss(gap,tg),protected:x.shield>Date.now(),cd:Math.max(0,(p.cd[k]||0)-Date.now()),revenge:(p.rev[k]||0)>Date.now(),left:PVP_PER_TARGET_DAY-(p.day.d===dk?(p.day.per[k]||0):0)}});
+ const chatRows=g=>S(g?'SELECT n,t FROM chat WHERE g=? ORDER BY id DESC LIMIT 30':'SELECT n,t FROM chat WHERE g IS NULL ORDER BY id DESC LIMIT 30').all(...(g?[g]:[])).reverse();
+ return{me,announce:KV.announce,market:S('SELECT id,seller,item AS key,qty,price FROM market ORDER BY id DESC LIMIT 100').all(),shop:SHOP,mobs:MOBS,recipes:RECIPES,war:warView(p),season:seasonView(p),pending:pending(key(p.name)),
+  chat:chatRows(null),gchat:p.gang?chatRows(p.gang):[],
+  rank:S('SELECT k FROM players ORDER BY lv DESC,xp DESC LIMIT 10').all().map(r=>{const x=P(r.k);return{name:x.name,lv:x.lv,wins:x.wins}}),
+  match:{gap:mg,min:MM_MIN_POOL},arena,
+  gangs:S('SELECT k FROM gangs ORDER BY rep DESC LIMIT 10').all().map(r=>{const g=G(r.k);return{name:g.name,level:g.level,rep:g.rep,leader:g.leader,n:g.members.length,max:GANG_MAX}}),gangCost:GANG_COST}}
+
+// ================= CLI =================
+function runCli(){
+ const [cmd,a,b,c]=process.argv.slice(2);
+ const withP=(name,fn)=>tx(()=>{const p=P(name);if(!p)throw`Player "${name}" not found`;fn(p)});
+ try{
+  if(cmd==='admin'&&['grant','revoke'].includes(a)){withP(b,p=>{p.admin=a==='grant'?true:undefined;if(a==='revoke')delete p.admin;audit('cli','admin_'+a,p.name)});console.log(`Admin ${a}ed: ${b}`)}
+  else if(cmd==='reset-password'){withP(a,p=>{checkPw(b,p.name);p.salt=crypto.randomBytes(16).toString('hex');p.hash=hashPw(b,p.salt);S('DELETE FROM sessions WHERE pk=?').run(key(p.name));audit('cli','reset_pw',p.name)});console.log('Password reset for',a)}
+  else if(cmd==='unban'){withP(a,p=>{delete p.ban;audit('cli','unban',p.name)});console.log('Unbanned',a)}
+  else if(cmd==='backup'){console.log('Backup written:',path.join(BACKUP_DIR,backupNow('manual')))}
+  else if(cmd==='stats'){console.log(ADM.overview().stats)}
+  else console.log('Commands: admin grant <name> | admin revoke <name> | reset-password <name> <newpass> | unban <name> | backup | stats')
+ }catch(e){console.error('Error:',e);process.exit(1)}
+ process.exit(0)}
+if(process.argv[2])runCli();
+
+// ================= startup jobs =================
+preRoll();tx(rollover);autoBackup();
+setInterval(()=>{preRoll();try{tx(rollover)}catch(e){console.error(e)}autoBackup()},60000);
+
+// ================= HTTP =================
+const cookieOf=req=>{const m=(req.headers.cookie||'').match(new RegExp('(?:^|;\\s*)'+COOKIE+'=([a-f0-9]+)'));return m&&m[1]};
+const clientIp=req=>{if(TRUST_PROXY){const x=String(req.headers['x-forwarded-for']||'').split(',').map(s=>s.trim()).filter(Boolean);if(x.length)return x[x.length-1]}return req.socket.remoteAddress};
+const isSecure=req=>!!req.socket.encrypted||(TRUST_PROXY&&req.headers['x-forwarded-proto']==='https');
+const secHeaders=(req)=>{const h={'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store',
+ 'Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
+ if(isSecure(req))h['Strict-Transport-Security']='max-age=31536000; includeSubDomains';return h};
+const setCookie=(req,token,clear)=>`${COOKIE}=${clear?'':token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${clear?0:SESSION_DAYS*86400}${isSecure(req)?'; Secure':''}`;
+const dummySalt=crypto.randomBytes(16).toString('hex');
+
+function reply(req,res,c,o,extra={}){const h={...secHeaders(req),'Content-Type':'application/json'};if(extra.cookie)h['Set-Cookie']=extra.cookie;res.writeHead(c,h);res.end(JSON.stringify(o))}
+function handle(req,url,b,ip){
+ const ex={};
+ // ---- public endpoints ----
+ if(url==='/api/register'){
+  const n=String(b.name||'').trim();if(!/^[A-Za-z0-9_]{3,16}$/.test(n))throw'Name: 3-16 letters/numbers.';if(RESERVED.includes(key(n)))throw'That name is reserved.';
+  checkPw(b.password,n);const L=(regLog.get(ip)||[]).filter(t=>Date.now()-t<3600e3);if(L.length>=REG_PER_HOUR)throw'Too many registrations from this network. Try later.';
+  if(P(n))throw'Name taken.';const salt=crypto.randomBytes(16).toString('hex');
+  const p={name:n,salt,hash:hashPw(b.password,salt),lv:1,xp:0,hp:115,gold:50,energy:MAX_ENERGY,ts:Date.now(),wep:null,arm:null,inv:{tea:2},afk:null,wins:0,created:Date.now(),seen:Date.now()};ensure(p);
+  const code=setRecovery(p);UP.set(key(n),p);L.push(Date.now());regLog.set(ip,L);ex.cookie=setCookie(req,newSession(key(n)));return[200,{recovery:code},ex]}
+ if(url==='/api/login'){
+  const name=String(b.name||''),k=key(name);throttle(k+'|'+ip);throttle('ip|'+ip);
+  const p=P(name),ok=p?verifyPw(p,b.password):(checkHash(b.password||'',dummySalt,''),false);
+  if(!ok){failed(k+'|'+ip,5);failed('ip|'+ip,20);throw'Wrong name or password.'}
+  if(isBanned(p))throw`Account banned${p.ban.reason?': '+p.ban.reason:''}${p.ban.until?' (until '+new Date(p.ban.until).toISOString().slice(0,16).replace('T',' ')+' UTC)':' (permanent)'}.`;
+  fails.delete(k+'|'+ip);p.seen=Date.now();ex.cookie=setCookie(req,newSession(k));return[200,{ok:true},ex]}
+ if(url==='/api/recover'){ // name + recovery code + new password
+  const name=String(b.name||''),k=key(name);throttle('rec|'+k+'|'+ip);throttle('ip|'+ip);
+  const p=P(name),ok=p&&p.rec?checkHash(normRec(b.code),p.rec.salt,p.rec.hash):(checkHash('x',dummySalt,''),false);
+  if(!ok){failed('rec|'+k+'|'+ip,5);failed('ip|'+ip,20);throw'Name or recovery code is wrong.'}
+  if(isBanned(p))throw'Account banned.';checkPw(b.password,p.name);p.salt=crypto.randomBytes(16).toString('hex');p.hash=hashPw(b.password,p.salt);
+  S('DELETE FROM sessions WHERE pk=?').run(k);const code=setRecovery(p);audit(p.name,'recover','',ip);fails.delete('rec|'+k+'|'+ip);
+  ex.cookie=setCookie(req,newSession(k));return[200,{recovery:code},ex]}
+ if(url==='/api/logout'){const t=cookieOf(req);if(t)S('DELETE FROM sessions WHERE h=?').run(sha(t));ex.cookie=setCookie(req,'',true);return[200,{ok:true},ex]}
+ // ---- authenticated ----
+ const tok=cookieOf(req)||(req.headers.authorization||'').replace('Bearer ','');
+ const p=sessionPlayer(tok);if(!p)return[401,{error:'Please login.'},{cookie:tok?setCookie(req,'',true):undefined}];
+ if(isBanned(p)){S('DELETE FROM sessions WHERE pk=?').run(key(p.name));return[403,{error:'Account banned.'},{cookie:setCookie(req,'',true)}]}
+ if(Date.now()-(p.seen||0)>60000)p.seen=Date.now();
+ const ctx={h:sha(tok)};rollover();
+ if(url==='/api/state')return[200,stateView(p),ex];
+ let m=url.match(/^\/api\/do\/(\w+)$/);if(m&&A[m[1]]){refresh(p);const r=A[m[1]](p,b);return[200,{...r,me:view(p)},ex]}
+ if(m=url.match(/^\/api\/account\/(\w+)$/)){if(!ACC[m[1]])return[404,{error:'Unknown'},ex];const r=ACC[m[1]](p,b,ctx);if(r.clear)ex.cookie=setCookie(req,'',true);return[200,{...r,me:view(p)},ex]}
+ if(m=url.match(/^\/api\/admin\/(\w+)$/)){if(!p.admin)return[403,{error:'Forbidden'},ex];if(m[1]==='backup'){ex.after=()=>({ok:'Backup created: '+backupNow('manual')});return[200,{},ex]}
+  if(!ADM[m[1]])return[404,{error:'Unknown'},ex];return[200,ADM[m[1]](p,b),ex]}
+ return[404,{error:'Unknown'},ex]}
+
+const rate={};
+function app(req,res){
+ const ip=clientIp(req),now=Date.now();
+ if(FORCE_HTTPS&&!isSecure(req)){res.writeHead(301,{Location:'https://'+(req.headers.host||'')+req.url});return res.end()}
+ rate[ip]=(rate[ip]||[]).filter(t=>now-t<1000);if(rate[ip].push(now)>10)return reply(req,res,429,{error:'Slow down'});
+ const url=req.url.split('?')[0];
+ if(req.method==='GET'&&!url.startsWith('/api')){const f=url==='/'?'index.html':url.slice(1).replace(/\.\./g,'');const fp=path.join(__dirname,'public',f);
+  if(!fs.existsSync(fp)||!fs.statSync(fp).isFile()){res.writeHead(404,secHeaders(req));return res.end()}
+  res.writeHead(200,{...secHeaders(req),'Content-Type':fp.endsWith('.html')?'text/html; charset=utf-8':'text/plain'});return res.end(fs.readFileSync(fp))}
+ if(req.method==='GET'&&url.startsWith('/api/admin/backup/')){ // admin-only backup download
+  try{const name=decodeURIComponent(url.slice(18));if(req.headers['x-requested-with']!=='cd')throw'Bad request';
+   const ok=tx(()=>{const p=sessionPlayer(cookieOf(req));return p&&p.admin});if(!ok){return reply(req,res,403,{error:'Forbidden'})}
+   if(!/^cyber-[\w-]+\.db$/.test(name)||!fs.existsSync(path.join(BACKUP_DIR,name)))return reply(req,res,404,{error:'Not found'});
+   tx(()=>audit('admin','download_backup',name));res.writeHead(200,{...secHeaders(req),'Content-Type':'application/octet-stream','Content-Disposition':`attachment; filename="${name}"`});return fs.createReadStream(path.join(BACKUP_DIR,name)).pipe(res)}
+  catch(e){return reply(req,res,400,{error:typeof e==='string'?e:'Bad request'})}}
+ if(req.method!=='POST'&&url!=='/api/state')return reply(req,res,405,{error:'Method not allowed'});
+ if(req.method==='POST'&&req.headers['x-requested-with']!=='cd')return reply(req,res,403,{error:'Bad request'});
+ let body='';req.on('data',d=>{body+=d;if(body.length>1e4)req.destroy()});
+ req.on('end',()=>{try{
+  const b=body?JSON.parse(body):{};preRoll();
+  const[c,o,ex]=tx(()=>handle(req,url,b,ip));let out=o;if(ex&&ex.after)out={...o,...ex.after()};reply(req,res,c,out,ex||{})}
+  catch(e){reply(req,res,400,{error:typeof e==='string'?e:'Bad request'});if(typeof e!=='string')console.error(e)}})}
+
+let server;
+if(TLS_CERT&&TLS_KEY){server=https.createServer({cert:fs.readFileSync(TLS_CERT),key:fs.readFileSync(TLS_KEY)},app);
+ if(E.HTTP_REDIRECT_PORT)http.createServer((q,s)=>{s.writeHead(301,{Location:'https://'+String(q.headers.host||'').replace(/:\d+$/,'')+(PORT===443?'':':'+PORT)+q.url});s.end()}).listen(+E.HTTP_REDIRECT_PORT)}
+else server=http.createServer(app);
+server.listen(PORT,()=>console.log(`Cyber Dynasty PBBG on ${TLS_CERT?'https':'http'}://localhost:${PORT}`+(TRUST_PROXY?' (behind proxy)':'')));
