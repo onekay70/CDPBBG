@@ -567,12 +567,16 @@ const clientIp = req => { if (TRUST_PROXY) { const x = String(req.headers['x-for
 const isSecure = req => !!req.socket.encrypted || (TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https');
 const secHeaders = req => {
   const h = {
-    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' https://trugate.net https://*.trugate.net; base-uri 'none'; form-action 'self'"
   };
   if (isSecure(req)) h['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'; return h;
 };
-const setCookie = (req, token, clear) => `${COOKIE}=${clear ? '' : token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${clear ? 0 : SESSION_DAYS * 86400}${isSecure(req) ? '; Secure' : ''}`;
+const setCookie = (req, token, clear) => {
+  const secure = isSecure(req) || Boolean(E.RENDER);
+  const sameSite = secure ? 'SameSite=None; Secure' : 'SameSite=Lax';
+  return `${COOKIE}=${clear ? '' : token}; Path=/; HttpOnly; ${sameSite}; Max-Age=${clear ? 0 : SESSION_DAYS * 86400}`;
+};
 const dummySalt = crypto.randomBytes(16).toString('hex');
 
 function reply(req, res, c, o, extra = {}) { const h = { ...secHeaders(req), 'Content-Type': 'application/json' }; if (extra.cookie) h['Set-Cookie'] = extra.cookie; res.writeHead(c, h); res.end(JSON.stringify(o)); }
