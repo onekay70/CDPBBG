@@ -1,1 +1,1 @@
-{"name":"cyber-dynasty-pbbg","version":"0.6.0","main":"server.js","engines":{"node":">=22.13"},"scripts":{"start":"node server.js"}}
+{"name":"cyber-dynasty-pbbg","version":"0.6.0","main":"server.js","engines":{"node":">=22.13"},"scripts":{"start":"node server.js"},"dependencies":{"@libsql/client":"^0.18.0","dotenv":"^18.0.10"}}

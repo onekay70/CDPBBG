@@ -1,4 +1,6 @@
-cyber.db*
-backups/
-data.json*
 node_modules/
+.env
+*.db
+*.db-shm
+*.db-wal
+backups/
