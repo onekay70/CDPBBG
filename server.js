@@ -266,21 +266,27 @@ const RECIPES = {
   bastion: { elite_alloy: 6, core: 2, gold: 400 },
   neon_dragon: { warden_fragment: 10, core: 4, gold: 1000 }
 };
+const CHROME_REVENANT = {
+  n: 'Chrome Revenant', kind: 'elite', lv: 8, hp: 155, atk: 26, def: 8, xp: 55, g: [30, 52],
+  energy: 15, material: 'elite_alloy', gearDrops: [
+    ['jadefang', 3], ['kestrel', 3], ['ghostweave', 3], ['bastion', 3]
+  ]
+};
 const MOBS = [
   { n: 'Rogue Drone', lv: 1, hp: 40, atk: 8, def: 1, xp: 12, g: [6, 12] }, { n: 'Jiangshi.exe', lv: 3, hp: 70, atk: 12, def: 3, xp: 22, g: [10, 20] },
   { n: 'Corp Samurai', lv: 6, hp: 120, atk: 20, def: 6, xp: 40, g: [20, 36] }, { n: 'Neon Oni', lv: 10, hp: 220, atk: 34, def: 10, xp: 80, g: [40, 70] },
   { n: 'Emperor AI Fragment', lv: 15, hp: 420, atk: 55, def: 18, xp: 160, g: [90, 150] },
-  {
-    n: 'Chrome Revenant', kind: 'elite', lv: 8, hp: 155, atk: 26, def: 8, xp: 55, g: [30, 52],
-    energy: 15, material: 'elite_alloy', gearDrops: [
-      ['jadefang', 3], ['kestrel', 3], ['ghostweave', 3], ['bastion', 3]
-    ]
-  },
+  CHROME_REVENANT,
   {
     n: 'Neon Warden', kind: 'weekly', lv: 12, hp: 260, atk: 37, def: 12, xp: 110, g: [60, 100],
     energy: 25, material: 'warden_fragment', gearDrops: [['neon_dragon', 2], ['jadefang', 8]]
   }
 ];
+const DAILY_CONTRACTS = {
+  hunt: { title: 'Hunt Patrol', objective: 'Win 3 Hunts.', target: 3, level: 1, reward: { scrap: 3 } },
+  net_run: { title: 'Net-Run Shift', objective: 'Claim a Net-Run after at least 1 minute.', target: 1, level: 1, reward: { gold: 50 } },
+  revenant: { title: 'Revenant Bounty', objective: 'Defeat Chrome Revenant.', target: 1, level: CHROME_REVENANT.lv, reward: { elite_alloy: 1 } }
+};
 const ri = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
 const maxhp = p => 100 + p.lv * 15, gear = (p, s) => p[s] ? ITEMS[p[s]].v : 0;
 const gangOf = p => G(p.gang), gbonus = p => { const g = gangOf(p); return g ? g.level * 2 : 0; };
@@ -301,7 +307,7 @@ const specialHunt = (mob, index) => ({
 });
 const seasonId = (now = Date.now()) => Math.floor(weekId(now) / SEASON_WEEKS);
 const seasonEnd = id => weekEnd(id * SEASON_WEEKS + SEASON_WEEKS - 1);
-const dayKey = () => new Date(Date.now() + TZ * 3600e3).toISOString().slice(0, 10);
+const dayKey = (now = Date.now()) => new Date(now + TZ * 3600e3).toISOString().slice(0, 10);
 const reward = (ctxTx, pk, r) => qRun(ctxTx, 'INSERT INTO rewards(pk,data) VALUES(?,?)', [pk, JSON.stringify(r)]);
 const pending = async (ctxTx, pk) => {
   const res = await ctxTx.sql.execute({ sql: 'SELECT data FROM rewards WHERE pk=?', args: [pk] });
@@ -356,6 +362,24 @@ function refresh(p) {
   if (t > 0) { p.energy = Math.min(MAX_ENERGY, p.energy + t); p.hp = Math.min(maxhp(p), p.hp + Math.ceil(maxhp(p) * 0.02) * t); p.ts += t * TICK; }
 }
 function addItem(p, k, q = 1) { p.inv[k] = (p.inv[k] || 0) + q; if (p.inv[k] <= 0) delete p.inv[k]; }
+function dailyContractsView(p) {
+  const day = dayKey();
+  const state = p.dailyContracts?.day === day ? p.dailyContracts : null;
+  const resetsAt = Date.parse(`${day}T00:00:00Z`) + 864e5 - TZ * 3600e3;
+  return {
+    day, resetsAt,
+    entries: Object.entries(DAILY_CONTRACTS).map(([id, contract]) => ({
+      id, ...contract, progress: state?.progress[id] || 0, claimed: !!state?.claimed[id]
+    }))
+  };
+}
+function recordContract(p, id, day) {
+  const contract = DAILY_CONTRACTS[id];
+  if (p.lv < contract.level) return;
+  if (p.dailyContracts?.day !== day) p.dailyContracts = { day, progress: {}, claimed: {} };
+  const progress = p.dailyContracts.progress;
+  progress[id] = Math.min(contract.target, (progress[id] || 0) + 1);
+}
 function spendMaterials(p, cost) {
   const materials = Object.entries(cost);
   for (const [key, qty] of materials) {
@@ -378,7 +402,7 @@ async function view(p, ctxTx) {
     title: p.titles[p.titles.length - 1] || null, lv: p.lv, xp: p.xp, need: p.lv * 50, hp: p.hp, maxhp: maxhp(p), energy: p.energy, maxenergy: MAX_ENERGY,
     tutorial: p.tutorial || null, gold: p.gold, atk: atk(p), def: def(p), huntAtk: huntAttack(p), huntDef: huntDefense(p), pvpAtk: pAtk(p), pvpDef: pDef(p), wep: p.wep, arm: p.arm, inv: p.inv, afk: p.afk, wins: p.wins,
     rep: p.rep, tier: t.n, nextTier: nx ? { n: nx.n, min: nx.min } : null, sf: p.sf, sw: p.sw, sl: p.sl, pw: p.pw, pl: p.pl,
-    career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS, gearSets: GEAR_SETS
+    career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS, gearSets: GEAR_SETS, contracts: dailyContractsView(p)
   };
 }
 
@@ -519,6 +543,9 @@ const A = {
     p.gold += gold;
     p.xp += mob.xp;
     p.wins++;
+    const contractDay = dayKey();
+    recordContract(p, 'hunt', contractDay);
+    if (mob === CHROME_REVENANT) recordContract(p, 'revenant', contractDay);
     log.push(`Victory! +${mob.xp} XP, +${gold} gold.`);
     if (victoryHeal > 0) {
       const recovered = Math.min(victoryHeal, maxhp(p) - p.hp);
@@ -555,9 +582,30 @@ const A = {
   afk_claim(p) {
     if (!p.afk) throw 'No active task.'; const mins = Math.min(AFK_CAP_MIN, Math.floor((Date.now() - p.afk.start) / 60000)); p.afk = null;
     const g = Math.round(mins * (1 + p.lv * 0.5)), x = Math.round(mins * (1 + p.lv * 0.3)), L = [`Task ended after ${mins} min: +${g} gold, +${x} XP.`];
-    if (mins > 0 && p.tutorial) p.tutorial.afk = true;
+    if (mins > 0) {
+      if (p.tutorial) p.tutorial.afk = true;
+      recordContract(p, 'net_run', dayKey());
+    }
     p.gold += g; p.xp += x; const s = Math.floor(mins / 10), c = Math.floor(mins / 60); if (s) { addItem(p, 'scrap', s); L.push(`Found ${s}x Circuit Scrap.`); } if (c) { addItem(p, 'core', c); L.push(`Found ${c}x Jade Core.`); }
     levelUp(p, L); return { log: L };
+  },
+  contract_claim(p, b) {
+    const id = b?.id;
+    if (typeof id !== 'string' || !Object.hasOwn(DAILY_CONTRACTS, id)) throw 'Unknown contract.';
+    const day = dayKey();
+    if (b.day !== day) throw 'The daily contracts have reset. Open Contracts again to refresh.';
+    const contract = DAILY_CONTRACTS[id];
+    if (p.lv < contract.level) throw `Need Lv${contract.level}.`;
+    const state = p.dailyContracts;
+    if (state?.day !== day || (state.progress[id] || 0) < contract.target) throw 'Contract incomplete.';
+    if (state.claimed[id]) throw 'Contract reward already claimed today.';
+    state.claimed[id] = true;
+    const payout = [];
+    for (const [key, qty] of Object.entries(contract.reward)) {
+      if (key === 'gold') { p.gold += qty; payout.push(`${qty} gold`); }
+      else { addItem(p, key, qty); payout.push(`${qty}× ${ITEMS[key].n}`); }
+    }
+    return { log: [`Contract claimed: ${contract.title} · ${payout.join(', ')}.`] };
   },
   buy(p, b) { const k = b.key, it = ITEMS[k]; if (!SHOP.includes(k)) throw 'Not sold here.'; if (p.gold < it.price) throw 'Not enough gold.'; p.gold -= it.price; addItem(p, k); return { log: ['Bought ' + it.n] }; },
   sell(p, b) { const it = ITEMS[b.key]; if (!it || !p.inv[b.key]) throw 'No such item.'; addItem(p, b.key, -1); p.gold += Math.floor(it.price / 2); return { log: ['Sold ' + it.n + ' for ' + Math.floor(it.price / 2)] }; },

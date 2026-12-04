@@ -23,6 +23,12 @@ tr.me td{background:#2a1850}.row{display:flex;gap:8px;flex-wrap:wrap}.row>div{fl
 .rarity-common{color:#c5bbda}.rarity-uncommon{color:#90ebaf}.rarity-rare{color:#c5a5ff}.rarity-legendary{color:#ffd166}
 .item-perk{display:block;color:#c5bbda;font-size:.9em}
 .hunt-meta{color:#c5bbda}
+.contract-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:10px}
+.contract-card{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;background:#120a23;border:1px solid #533777}
+.contract-card.ready{border-color:#3dff8f}
+.contract-card h3,.contract-card p{margin:0}
+.contract-card progress{width:100%;accent-color:#08d9d6}
+.contract-card button{margin-top:auto}
 .forge-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:10px}
 .forge-slot{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;background:#120a23;border:1px solid #533777}
 .forge-slot h3,.forge-slot p,.forge-slot ul{margin:0}
@@ -242,6 +248,27 @@ function gearComparison(player, itemKey, rowKey, expanded){
   ${setChanges.length?`<ul>${setChanges.join('')}</ul>`:''}
  </details>`;
 }
+function contractsPanel(player){
+ const {day,resetsAt,entries}=player.contracts;
+ const nextReset=new Date(resetsAt);
+ const localReset=nextReset.toLocaleString(undefined,{weekday:'short',hour:'numeric',minute:'2-digit',timeZoneName:'short'});
+ return `<h2>Daily Contracts</h2>
+  <p class=hunt-meta>Game day ${esc(day)} · Resets at midnight in game time (<time datetime="${nextReset.toISOString()}">${esc(localReset)}</time>).</p>
+  <div class=contract-grid>${entries.map(contract=>{
+   const locked=player.lv<contract.level;
+   const ready=!locked&&!contract.claimed&&contract.progress>=contract.target;
+   const status=contract.claimed?'Claimed':locked?`Unlocks at Lv ${contract.level}`:ready?'Claim':'In progress';
+   const reward=Object.entries(contract.reward).map(([key,qty])=>key==='gold'?`${qty} gold`:`${qty}× ${esc(player.items[key].n)}`).join(', ');
+   return `<section class="contract-card ${ready?'ready':''}">
+    <h3>${esc(contract.title)}</h3>
+    <p>${esc(contract.objective)}</p>
+    <p>${contract.progress}/${contract.target}</p>
+    <progress aria-label="${esc(contract.title)} progress" value="${contract.progress}" max="${contract.target}">${contract.progress}/${contract.target}</progress>
+    <p class=g>Reward · ${reward}</p>
+    <button ${ready?'':'disabled'} onclick="act('contract_claim',{id:'${esc(contract.id)}',day:'${esc(day)}'})">${status}</button>
+   </section>`;
+  }).join('')}</div>`;
+}
 function huntButton(player, index, level, energy, cleared=false){
  const reason=cleared?'Cleared this week':player.lv<level?`Need Lv${level}`:player.afk?'On AFK task':player.energy<energy?`Need ${energy} energy`:player.hp<player.maxhp*0.2?'HP below 20%':'';
  return `<button ${reason?'disabled':''} onclick="act('hunt',{mob:${index}})">${reason||'Fight'}</button>`;
@@ -321,9 +348,10 @@ function admAct(a,name){
 }
 function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
  const expandedComparisons=new Set(Array.from(document.querySelectorAll('details[data-gear-compare][open]'),detail=>detail.dataset.gearCompare));
- const tabs=['hunt','afk','arena','season','war','gang','craft','forge','shop','bag','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
+ const tabs=['hunt','afk','contracts','arena','season','war','gang','craft','forge','shop','bag','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
  if(tab==='hunt')body=featuredHunts(m,I)+`<b>Standard Hunts</b> (10 energy each)<table>${S.mobs.map((x,i)=>`<tr><td>${esc(x.n)}</td><td>Lv${x.lv}</td><td>HP ${x.hp}</td><td>ATK ${x.atk}</td><td>${huntButton(m,i,Math.max(1,x.lv-2),10)}</td></tr>`).join('')}</table>`;
  if(tab==='afk'){const mins=m.afk?Math.min(480,Math.floor((Date.now()-m.afk.start)/60000)):0;body=`<b>AFK Task: Net-Run</b><p>Runs even when you are offline (max 8h). Longer runs also find Circuit Scrap and Jade Cores.</p>`+(m.afk?`<p>Running for <b>${mins}</b> min. Estimated: <span class=g>${Math.round(mins*(1+m.lv*.5))} gold</span>, ${Math.round(mins*(1+m.lv*.3))} XP.</p><button onclick="act('afk_claim')">Claim &amp; Stop</button>`:`<button onclick="act('afk_start')">Start Task</button>`)}
+ if(tab==='contracts')body=contractsPanel(m);
  if(tab==='craft')body=`<b>Fabricator 工坊</b><p>Elite Alloy comes from the Chrome Revenant. Warden Fragments come from the weekly Neon Warden.</p><table>${Object.entries(S.recipes).map(([k,r])=>{
   const ok=Object.entries(r).every(([item,qty])=>have(m,item,qty));
   const materials=Object.entries(r).map(([item,qty])=>`<span class="${have(m,item,qty)?'':'r'}">${qty} ${item==='gold'?'gold':esc(I[item].n)}${I[item]?.type==='material'?` (${m.inv[item]||0} owned)`:''}</span>`).join(', ');

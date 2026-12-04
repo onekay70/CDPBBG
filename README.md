@@ -67,3 +67,15 @@ No database migration is needed. Older player inventories and listings are compa
 - Chrome Vanguard pairs Kestrel Arc Sabre with Bastion Carapace and adds 3 percentage points to Hunt crit chance, for 16% total with Kestrel and the base crit chance.
 - A set activates when both pieces are equipped. Any combination of Forge tiers works. Set bonuses apply in Hunts.
 - The Bag shows set progress and missing pieces. Open **Compare** on equipment in the Bag or Market to see the equipped item, base and Forge stat differences, and any set bonus that would activate or be lost.
+
+## Daily Contracts
+
+Open **Contracts** to see your progress and claim each reward once per game day.
+
+| Contract | Objective | Reward |
+| --- | --- | --- |
+| Hunt Patrol | Win three Hunts | 3 Circuit Scrap |
+| Net-Run Shift | Claim a Net-Run after at least one minute | 50 gold |
+| Revenant Bounty | Defeat Chrome Revenant (level 8+) | 1 Elite Alloy in addition to the Hunt loot |
+
+Contracts reset at midnight in the game's configured timezone. Hunt victories count on the day the player wins. Net-Runs count on the day the player claims the run. Unclaimed contract rewards expire at the reset. Progress is tracked from this release onward and uses the existing player data without a database migration.
