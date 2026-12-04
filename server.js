@@ -239,6 +239,18 @@ const ITEMS = {
   elite_alloy: { n: 'Elite Alloy', type: 'material', rarity: 'uncommon', price: 30 },
   warden_fragment: { n: 'Warden Fragment', type: 'material', rarity: 'rare', price: 100 }
 };
+const FORGE_COSTS = [
+  { scrap: 6, gold: 40 },
+  { elite_alloy: 2, gold: 100 },
+  { elite_alloy: 4, core: 1, gold: 200 }
+];
+for (const [key, item] of Object.entries(ITEMS)) {
+  if (item.type !== 'weapon' && item.type !== 'armor') continue;
+  // Each tier is a distinct inventory and Market item with the same base stats.
+  for (let level = 1; level <= FORGE_COSTS.length; level++) {
+    ITEMS[`${key}+${level}`] = { ...item, n: `${item.n} +${level}`, forgeLevel: level, baseKey: key };
+  }
+}
 const SHOP = ['tea', 'w1', 'w2', 'w3', 'a1', 'a2', 'a3'];
 const RECIPES = {
   tea2: { scrap: 3, gold: 10 }, stim: { core: 2, scrap: 5 },
@@ -269,6 +281,8 @@ const ri = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
 const maxhp = p => 100 + p.lv * 15, gear = (p, s) => p[s] ? ITEMS[p[s]].v : 0;
 const gangOf = p => G(p.gang), gbonus = p => { const g = gangOf(p); return g ? g.level * 2 : 0; };
 const atk = p => 8 + p.lv * 2 + gear(p, 'wep') + gbonus(p), def = p => 2 + p.lv + gear(p, 'arm') + gbonus(p);
+const huntAttack = p => atk(p) + (ITEMS[p.wep]?.forgeLevel || 0);
+const huntDefense = p => def(p) + (ITEMS[p.arm]?.forgeLevel || 0);
 const pAtk = p => 8 + p.lv * 2 + Math.floor((gear(p, 'wep') + gbonus(p)) * GEAR_PVP), pDef = p => 2 + p.lv + Math.floor((gear(p, 'arm') + gbonus(p)) * GEAR_PVP);
 const mitig = d => 60 / (60 + d);
 
@@ -336,6 +350,17 @@ function refresh(p) {
   if (t > 0) { p.energy = Math.min(MAX_ENERGY, p.energy + t); p.hp = Math.min(maxhp(p), p.hp + Math.ceil(maxhp(p) * 0.02) * t); p.ts += t * TICK; }
 }
 function addItem(p, k, q = 1) { p.inv[k] = (p.inv[k] || 0) + q; if (p.inv[k] <= 0) delete p.inv[k]; }
+function spendMaterials(p, cost) {
+  const materials = Object.entries(cost);
+  for (const [key, qty] of materials) {
+    const available = key === 'gold' ? p.gold : p.inv[key] || 0;
+    if (available < qty) throw 'Missing materials.';
+  }
+  for (const [key, qty] of materials) {
+    if (key === 'gold') p.gold -= qty;
+    else addItem(p, key, -qty);
+  }
+}
 function levelUp(p, msgs) { while (p.xp >= p.lv * 50) { p.xp -= p.lv * 50; p.lv++; p.hp = maxhp(p); msgs.push('LEVEL UP! You are now Lv' + p.lv); } }
 function note(p, t) { p.notes.push({ t, ts: Date.now() }); p.notes = p.notes.slice(-10); }
 function gview(g) { return { name: g.name, leader: g.leader, level: g.level, bank: g.bank, rep: g.rep, members: g.members.map(m => (P(m) || {}).name || m), upcost: 1000 * g.level }; }
@@ -345,7 +370,7 @@ async function view(p, ctxTx) {
   return {
     name: p.name, admin: !!p.admin, hasRecovery: !!p.rec, sessions: Number(sesRes.rows[0].c), muted: (p.mute || 0) > Date.now(),
     title: p.titles[p.titles.length - 1] || null, lv: p.lv, xp: p.xp, need: p.lv * 50, hp: p.hp, maxhp: maxhp(p), energy: p.energy, maxenergy: MAX_ENERGY,
-    tutorial: p.tutorial || null, gold: p.gold, atk: atk(p), def: def(p), pvpAtk: pAtk(p), pvpDef: pDef(p), wep: p.wep, arm: p.arm, inv: p.inv, afk: p.afk, wins: p.wins,
+    tutorial: p.tutorial || null, gold: p.gold, atk: atk(p), def: def(p), huntAtk: huntAttack(p), huntDef: huntDefense(p), pvpAtk: pAtk(p), pvpDef: pDef(p), wep: p.wep, arm: p.arm, inv: p.inv, afk: p.afk, wins: p.wins,
     rep: p.rep, tier: t.n, nextTier: nx ? { n: nx.n, min: nx.min } : null, sf: p.sf, sw: p.sw, sl: p.sl, pw: p.pw, pl: p.pl,
     career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS
   };
@@ -451,8 +476,8 @@ const A = {
     const weapon = ITEMS[p.wep];
     const armor = ITEMS[p.arm];
     const critChance = (8 + (weapon?.huntCrit || 0)) / 100;
-    const attack = atk(p);
-    const defense = def(p);
+    const attack = huntAttack(p);
+    const defense = huntDefense(p);
     const log = [`You encounter ${mob.n} (HP ${mob.hp}).`];
     let enemyHp = mob.hp;
     let firstHit = true;
@@ -537,9 +562,24 @@ const A = {
   },
   craft(p, b) {
     if (!Object.hasOwn(RECIPES, b.key)) throw 'Unknown recipe.';
-    const r = RECIPES[b.key];
-    for (const k in r) { if (k === 'gold' ? p.gold < r[k] : (p.inv[k] || 0) < r[k]) throw 'Missing materials.'; }
-    for (const k in r) { if (k === 'gold') p.gold -= r[k]; else addItem(p, k, -r[k]); } addItem(p, b.key); return { log: ['Crafted ' + ITEMS[b.key].n + '!'] };
+    spendMaterials(p, RECIPES[b.key]);
+    addItem(p, b.key);
+    return { log: ['Crafted ' + ITEMS[b.key].n + '!'] };
+  },
+  forge(p, b) {
+    const slot = b?.slot;
+    if (slot !== 'wep' && slot !== 'arm') throw 'Choose a weapon or armor slot.';
+    const key = p[slot];
+    const item = ITEMS[key];
+    if (!item || item.type !== (slot === 'wep' ? 'weapon' : 'armor')) throw 'Equip gear to upgrade it.';
+    if (b.key !== key) throw 'Your equipped gear changed. Check the Forge before trying again.';
+    const level = item.forgeLevel || 0;
+    const cost = FORGE_COSTS[level];
+    if (!cost) throw 'This gear is already at +3.';
+    const upgraded = `${item.baseKey || key}+${level + 1}`;
+    spendMaterials(p, cost);
+    p[slot] = upgraded;
+    return { log: [`Forge complete: ${ITEMS[upgraded].n} (+${level + 1} Hunt ${slot === 'wep' ? 'ATK' : 'DEF'}).`] };
   },
   market_list(p, b, ctxTx) {
     const q = Math.max(1, b.qty | 0), pr = Math.floor(b.price); if (!Object.hasOwn(ITEMS, b.key) || (p.inv[b.key] || 0) < q) throw 'Not enough items.'; if (!(pr > 0 && pr <= 1e9)) throw 'Bad price.';
@@ -728,7 +768,7 @@ async function stateView(p, ctxTx, seasonRolled) {
     me, announce: KV.announce, market: mktRes.rows, shop: SHOP, mobs: MOBS.filter(mob => !mob.kind),
     specialHunts: MOBS.map((mob, index) => mob.kind ? specialHunt(mob, index) : null).filter(Boolean),
     weeklyHunt: { cleared: p.wardenWinWeek === huntWeek, resetsAt: weekEnd(huntWeek) },
-    recipes: RECIPES, war: warView(p), season, pending: pend,
+    recipes: RECIPES, forgeCosts: FORGE_COSTS, war: warView(p), season, pending: pend,
     chat: chatRes.rows.reverse(), gchat: gchatRes.rows.reverse(), rank: rank.rows, match: { gap: mg, min: MM_MIN_POOL }, arena, gangs, gangCost: GANG_COST
   };
 }

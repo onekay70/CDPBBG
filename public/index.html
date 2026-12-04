@@ -23,6 +23,12 @@ tr.me td{background:#2a1850}.row{display:flex;gap:8px;flex-wrap:wrap}.row>div{fl
 .rarity-common{color:#c5bbda}.rarity-uncommon{color:#90ebaf}.rarity-rare{color:#c5a5ff}.rarity-legendary{color:#ffd166}
 .item-perk{display:block;color:#c5bbda;font-size:.9em}
 .hunt-meta{color:#c5bbda}
+.forge-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:10px}
+.forge-slot{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;background:#120a23;border:1px solid #533777}
+.forge-slot h3,.forge-slot p,.forge-slot ul{margin:0}
+.forge-slot ul{padding-left:1.4em}
+.forge-slot button{margin-top:auto}
+.forge-bonus{color:#ffd166}
 </style></head><body><div id="app"><h1>CYBER DYNASTY<small>赛 博 王 朝</small></h1><div id="connection" role="status" hidden></div><div id="main">Connecting to Cyber Dynasty…</div></div>
 <script>
 let S=null,tab='hunt',chan='global',logs=[],AD=null,ADQ=[],authMode='login',noRec=null;
@@ -169,7 +175,8 @@ function itemDetail(item){
  if(item.huntHeal)perk=`Recover up to ${item.huntHeal} HP after a Hunt win.`;
  if(item.huntCrit)perk=`+${item.huntCrit} percentage points to Hunt crit chance.`;
  if(item.huntGuard)perk=`Reduce the first hit taken in a Hunt by ${item.huntGuard}%.`;
- return esc(stat)+(perk?`<span class=item-perk>${esc(perk)} PvE only.</span>`:'');
+ const forgeBonus=item.forgeLevel?`<span class="item-perk forge-bonus">+${item.forgeLevel} ${item.type==='weapon'?'ATK':'DEF'} in Hunts</span>`:'';
+ return esc(stat)+forgeBonus+(perk?`<span class=item-perk>${esc(perk)} PvE only.</span>`:'');
 }
 function huntButton(player, index, level, energy, cleared=false){
  const reason=cleared?'Cleared this week':player.lv<level?`Need Lv${level}`:player.afk?'On AFK task':player.energy<energy?`Need ${energy} energy`:player.hp<player.maxhp*0.2?'HP below 20%':'';
@@ -195,6 +202,26 @@ function featuredHunts(player, items){
 }
 const bar=(v,m,c)=>`<div class=bar><i style="width:${Math.min(100,v/m*100)}%;background:${c}"></i></div>`;
 const have=(m,k,q)=>k==='gold'?m.gold>=q:(m.inv[k]||0)>=q;
+function forgeSlot(player, slot, label, stat){
+ const key=player[slot];
+ const item=player.items[key];
+ if(!item)return `<section class=forge-slot><h3>${label}</h3><p>Equip gear from your Bag to upgrade it.</p></section>`;
+ const level=item.forgeLevel||0;
+ const next=S.forgeCosts[level];
+ const details=next?forgeUpgradeDetails(player,slot,key,stat,level,next):'<p class=forge-bonus>Maximum upgrade · +3</p>';
+ return `<section class=forge-slot><h3>${label}</h3><div>${itemLabel(item)}</div><div>${itemDetail(item)}</div>${details}</section>`;
+}
+function forgeUpgradeDetails(player, slot, key, stat, level, cost){
+ const materials=Object.entries(cost);
+ const ready=materials.every(([name,qty])=>have(player,name,qty));
+ return `<p>Next: +${level+1} ${stat} in Hunts</p>
+  <ul>${materials.map(([name,qty])=>{
+   const available=name==='gold'?player.gold:player.inv[name]||0;
+   const label=name==='gold'?'gold':esc(player.items[name].n);
+   return `<li class="${available>=qty?'':'r'}">${qty} ${label} (${available} owned)</li>`;
+  }).join('')}</ul>
+  <button ${ready?'':'disabled'} onclick="act('forge',{slot:'${slot}',key:'${esc(key)}'})">${ready?`Upgrade to +${level+1}`:'Need materials'}</button>`;
+}
 const dur=ms=>{const s=Math.floor(ms/1000),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'};
 const OC={'Easy':'ok','Even':'g','Hard':'r','Very hard':'r'};
 const tg=n=>n>0?`<span class=r>▲${n}</span>`:n<0?`<span class=ok>▼${-n}</span>`:'<span class=m>=</span>';
@@ -229,7 +256,7 @@ function admAct(a,name){
  adm(a,x);
 }
 function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
- const tabs=['hunt','afk','arena','season','war','gang','craft','shop','bag','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
+ const tabs=['hunt','afk','arena','season','war','gang','craft','forge','shop','bag','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
  if(tab==='hunt')body=featuredHunts(m,I)+`<b>Standard Hunts</b> (10 energy each)<table>${S.mobs.map((x,i)=>`<tr><td>${esc(x.n)}</td><td>Lv${x.lv}</td><td>HP ${x.hp}</td><td>ATK ${x.atk}</td><td>${huntButton(m,i,Math.max(1,x.lv-2),10)}</td></tr>`).join('')}</table>`;
  if(tab==='afk'){const mins=m.afk?Math.min(480,Math.floor((Date.now()-m.afk.start)/60000)):0;body=`<b>AFK Task: Net-Run</b><p>Runs even when you are offline (max 8h). Longer runs also find Circuit Scrap and Jade Cores.</p>`+(m.afk?`<p>Running for <b>${mins}</b> min. Estimated: <span class=g>${Math.round(mins*(1+m.lv*.5))} gold</span>, ${Math.round(mins*(1+m.lv*.3))} XP.</p><button onclick="act('afk_claim')">Claim &amp; Stop</button>`:`<button onclick="act('afk_start')">Start Task</button>`)}
  if(tab==='craft')body=`<b>Fabricator 工坊</b><p>Elite Alloy comes from the Chrome Revenant. Warden Fragments come from the weekly Neon Warden.</p><table>${Object.entries(S.recipes).map(([k,r])=>{
@@ -237,6 +264,8 @@ function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
   const materials=Object.entries(r).map(([item,qty])=>`<span class="${have(m,item,qty)?'':'r'}">${qty} ${item==='gold'?'gold':esc(I[item].n)}${I[item]?.type==='material'?` (${m.inv[item]||0} owned)`:''}</span>`).join(', ');
   return `<tr><td>${itemLabel(I[k])}<br>${itemDetail(I[k])}</td><td>${materials}</td><td><button ${ok?'':'disabled'} onclick="act('craft',{key:'${k}'})">Craft</button></td></tr>`;
  }).join('')}</table>`;
+ if(tab==='forge')body=`<h2>Forge</h2><p>Upgrade equipped gear up to +${S.forgeCosts.length}. Upgrades always succeed and add power in Hunts.</p>
+  <div class=forge-grid>${forgeSlot(m,'wep','Equipped weapon','ATK')}${forgeSlot(m,'arm','Equipped armor','DEF')}</div>`;
  if(tab==='arena'){const sh=m.shield>Date.now();body=`<b>PvP Arena</b> (15 energy). Season ${SN.no}: <span class=g>${m.sw}W / ${m.sl}L</span>, Rep <span class=g>${m.rep}</span> (${esc(m.tier)})${sh?' — <span class=r>You are protected</span>':''}
   <br><span class=m>Matchmaking: opponents within ±5 levels and ±${S.match.gap} tier${S.match.gap>1?'s':''} of yours${S.match.gap>1?' (range widened because fewer than '+S.match.min+' players are in your tier)':''}. ▲ = higher tier, ▼ = lower tier.</span>
   <br><span class=m>PvP power: ATK ${m.pvpAtk} / DEF ${m.pvpDef} (gear and gang bonuses count 30% in PvP). Max 3 attacks per target per day.</span>
@@ -286,7 +315,7 @@ function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
     <li>${m.tutorial.afk?'✓ Finish a Net-Run':'Start a Net-Run in AFK and claim it after at least a minute'}</li>
    </ul></div>`:'';
  const ann=S.announce?`<div class="box ann">📢 ${esc(S.announce.text)}</div>`:'';
- $('main').innerHTML=`<div class="box"><div class=row><div><b>${esc(m.name)}</b> ${m.title?'<span class=g>« '+esc(m.title)+' »</span>':''} Lv${m.lv} ${m.gang?'['+esc(m.gang.name)+']':''} &nbsp; <span class=g>${m.gold}g</span><br>ATK ${m.atk} DEF ${m.def} | <span class=g>${esc(m.tier)}</span> Rep ${m.rep}<br>Weapon: ${m.wep?itemLabel(I[m.wep]):'-'} | Armor: ${m.arm?itemLabel(I[m.arm]):'-'}</div>
+ $('main').innerHTML=`<div class="box"><div class=row><div><b>${esc(m.name)}</b> ${m.title?'<span class=g>« '+esc(m.title)+' »</span>':''} Lv${m.lv} ${m.gang?'['+esc(m.gang.name)+']':''} &nbsp; <span class=g>${m.gold}g</span><br>Hunt ATK ${m.huntAtk} DEF ${m.huntDef} | <span class=g>${esc(m.tier)}</span> Rep ${m.rep}<br>Weapon: ${m.wep?itemLabel(I[m.wep]):'-'} | Armor: ${m.arm?itemLabel(I[m.arm]):'-'}</div>
  <div>HP ${m.hp}/${m.maxhp}${bar(m.hp,m.maxhp,'#ff2e63')}Energy ${m.energy}/${m.maxenergy}${bar(m.energy,m.maxenergy,'#08d9d6')}XP ${m.xp}/${m.need}${bar(m.xp,m.need,'#ffd166')}</div></div></div>${ann}${pend}${tutorial}
  ${!m.hasRecovery?'<div class="box ann">⚠ No recovery code set. Open ACCOUNT → New recovery code.</div>':''}
  <nav>${tabs.map(t=>`<button class="${t===tab?'on':''}" onclick="tab='${t}';render()">${t.toUpperCase()}</button>`).join('')}</nav><div class=box>${body.replaceAll('<table>', '<div class=table-scroll tabindex=0 aria-label="Scrollable table"><table>').replaceAll('</table>', '</table></div>')}</div><div class=box id=log>${logs.join('<br>')}</div>

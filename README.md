@@ -46,3 +46,17 @@ Use one game-server instance initially. The database transaction now covers both
 - The Fabricator crafts Rare gear with Elite Alloy and forges Neon Dragon Exo-Armor with 10 Warden Fragments, 4 Jade Cores and 1,000 gold. Materials and gear can be traded through the existing Market.
 - Fixed ATK and DEF bonuses follow the existing Arena scaling. Special gear effects apply only to Hunts.
 - The update uses the existing player and inventory storage. An existing database can be reused without a schema migration.
+
+## Forge upgrades
+
+Open the **Forge** tab to upgrade an equipped weapon or armor. Each upgrade always succeeds when its materials are available. The displayed bonus is the total for that tier and applies in Hunts. A weapon adds ATK and armor adds DEF.
+
+| Tier | Hunt bonus | Cost for this step |
+| --- | --- | --- |
+| +1 | +1 ATK or DEF | 6 Circuit Scrap and 40 gold |
+| +2 | +2 ATK or DEF | 2 Elite Alloy and 100 gold |
+| +3 | +3 ATK or DEF | 4 Elite Alloy, 1 Jade Core and 200 gold |
+
+The upgrade follows the item when taken off, listed, bought or returned from the Market. Each tier has its own inventory stack. The shop's buyback price uses the base item price. Arena calculations use the base equipment stats.
+
+No database migration is needed. Older player inventories and listings are compatible with the Forge release. Versions before the Forge cannot interpret upgraded item IDs, so restore a pre-Forge backup if rolling the server back after upgrades have been created.
