@@ -4,10 +4,17 @@
 require('dotenv').config();
 const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const { createClient } = require('@libsql/client');
+const { setTimeout: wait } = require('node:timers/promises');
 
 const E = process.env;
 const PORT = +(E.PORT || 3000);
-const DATA_DIR = E.DATA_DIR || __dirname;
+const DATA_DIR = path.resolve(E.DATA_DIR || __dirname);
+const LOCAL_DB = !E.TURSO_DATABASE_URL || E.TURSO_DATABASE_URL.startsWith('file:');
+const DB_URL = E.TURSO_DATABASE_URL || require('node:url').pathToFileURL(path.join(DATA_DIR, 'cyber.db')).href;
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_KEEP = Math.max(1, Number.parseInt(E.BACKUP_KEEP, 10) || 14);
+const BACKUP_HOURS = Number(E.BACKUP_HOURS ?? 6);
+fs.mkdirSync(DATA_DIR, { recursive: true });
 const TZ = +(E.TZ_OFFSET_HOURS ?? 8), JOIN_H = +(E.WAR_JOIN_HOURS ?? 12), SEASON_WEEKS = +(E.SEASON_WEEKS ?? 4), CARRY = +(E.SEASON_CARRY ?? 0.2), MIN_FIGHTS = +(E.SEASON_MIN_FIGHTS ?? 5);
 const MM_MIN_POOL = +(E.MATCH_MIN_POOL ?? 5);
 const SESSION_DAYS = +(E.SESSION_DAYS ?? 30), MAX_SESSIONS = 5, REG_PER_HOUR = +(E.REG_PER_HOUR ?? 5);
@@ -16,7 +23,7 @@ const COOKIE = 'cd_sid';
 
 // ================= storage layer (Turso / libSQL) =================
 const db = createClient({
-  url: E.TURSO_DATABASE_URL || `file:${path.join(DATA_DIR, 'cyber.db')}`,
+  url: DB_URL,
   authToken: E.TURSO_AUTH_TOKEN || undefined,
 });
 
@@ -40,6 +47,7 @@ const delGang = (k, t) => {
 };
 
 async function initDb() {
+  if (LOCAL_DB) await db.execute('PRAGMA journal_mode = WAL');
   await db.batch([
     `CREATE TABLE IF NOT EXISTS players(k TEXT PRIMARY KEY,name TEXT,token TEXT,lv INT,xp INT,rep INT,sf INT,sw INT,sl INT,gang TEXT,data TEXT NOT NULL,seen INT)`,
     `CREATE INDEX IF NOT EXISTS i_rep ON players(rep DESC,sw DESC)`,
@@ -64,13 +72,30 @@ async function initDb() {
 }
 
 // Pramuat semua pemain/geng terlibat ke dalam cache memori sebelum fungsi transaksi dijalankan
-async function loadAllState() {
+async function loadAllState(sql, stateToken) {
   UP = new Map();
   UG = new Map();
-  const [gRes, pRes, kvRes] = await Promise.all([
-    db.execute('SELECT k, data FROM gangs'),
-    db.execute('SELECT k, data FROM players'),
-    db.execute('SELECT k, v FROM kv')
+  const kvRes = await sql.execute('SELECT k, v FROM kv');
+  for (const k in KV) { KV[k] = null; delete KVC[k]; }
+  for (const r of kvRes.rows) {
+    KV[r.k] = JSON.parse(r.v);
+    KVC[r.k] = r.v;
+  }
+
+  // Rollovers need every player. Normal polling only needs the local matchmaking pool.
+  const scoped = stateToken && KV.war?.week === weekId() && KV.season?.id === seasonId();
+  const playerQuery = scoped ? {
+    sql: `WITH me AS (
+            SELECT players.lv FROM players JOIN sessions ON players.k = sessions.pk
+            WHERE sessions.h=? AND sessions.last>=?
+          )
+          SELECT k, data FROM players
+          WHERE lv BETWEEN (SELECT lv - 5 FROM me) AND (SELECT lv + 5 FROM me)`,
+    args: [sha(stateToken), Date.now() - SESSION_DAYS * 864e5]
+  } : 'SELECT k, data FROM players';
+  const [gRes, pRes] = await Promise.all([
+    sql.execute('SELECT k, data FROM gangs'),
+    sql.execute(playerQuery)
   ]);
   for (const r of gRes.rows) {
     const g = JSON.parse(r.data);
@@ -83,22 +108,36 @@ async function loadAllState() {
     ensure(p);
     UP.set(r.k, p);
   }
-  for (const k in KV) { KV[k] = null; delete KVC[k]; }
-  for (const r of kvRes.rows) {
-    KV[r.k] = JSON.parse(r.v);
-    KVC[r.k] = r.v;
-  }
 }
 
 // Baris gilir (mutex) transaksi supaya penulisan ke Turso tidak bertindih
 let txQueue = Promise.resolve();
-function tx(fn) {
-  const run = async () => {
-    await loadAllState();
-    const ctxTx = { _delGangs: new Set(), _sqls: [] };
+function serialize(fn) {
+  const task = txQueue.then(fn);
+  txQueue = task.catch(() => {});
+  return task;
+}
+
+async function beginWrite() {
+  for (let attempt = 0; ; attempt++) {
     try {
+      return await db.transaction('write');
+    } catch (error) {
+      if (error.code !== 'SQLITE_BUSY' || attempt === 4) throw error;
+      // Retry only before any game operation has started.
+      await wait(25 * 2 ** attempt + crypto.randomInt(15));
+    }
+  }
+}
+
+function tx(fn, stateToken) {
+  return serialize(async () => {
+    const sql = await beginWrite();
+    const ctxTx = { sql, _delGangs: new Set(), _sqls: [] };
+    try {
+      await loadAllState(sql, stateToken);
       const res = await fn(ctxTx);
-      const stmts = [...ctxTx._sqls];
+      const stmts = ctxTx._sqls;
       for (const dk of ctxTx._delGangs) {
         stmts.push({ sql: 'DELETE FROM gangs WHERE k=?', args: [dk] });
       }
@@ -106,7 +145,9 @@ function tx(fn) {
         const s = JSON.stringify(p);
         if (s !== RAW.get(p)) {
           stmts.push({
-            sql: 'INSERT OR REPLACE INTO players(k,name,token,lv,xp,rep,sf,sw,sl,gang,data,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            sql: `INSERT INTO players(k,name,token,lv,xp,rep,sf,sw,sl,gang,data,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                  ON CONFLICT(k) DO UPDATE SET name=excluded.name,token=excluded.token,lv=excluded.lv,xp=excluded.xp,
+                  rep=excluded.rep,sf=excluded.sf,sw=excluded.sw,sl=excluded.sl,gang=excluded.gang,data=excluded.data,seen=excluded.seen`,
             args: [k, p.name, null, p.lv, p.xp, p.rep || 0, p.sf || 0, p.sw || 0, p.sl || 0, p.gang || null, s, p.seen || 0]
           });
         }
@@ -125,27 +166,54 @@ function tx(fn) {
         const s = JSON.stringify(KV[n]);
         if (s !== KVC[n]) {
           stmts.push({ sql: 'INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)', args: [n, s] });
-          KVC[n] = s;
         }
       }
-      if (stmts.length) await db.batch(stmts, 'write');
+      if (stmts.length) await sql.batch(stmts);
+      await sql.commit();
       return res;
-    } catch (e) {
-      for (const n in KV) KV[n] = KVC[n] ? JSON.parse(KVC[n]) : null;
-      throw e;
+    } finally {
+      sql.close();
     }
-  };
-  const p = txQueue.then(run, run);
-  txQueue = p.catch(() => {});
-  return p;
+  });
 }
 
 const qRun = (ctxTx, sql, args = []) => ctxTx._sqls.push({ sql, args });
+async function flushSql(ctxTx) {
+  if (ctxTx._sqls.length) await ctxTx.sql.batch(ctxTx._sqls.splice(0));
+}
 const audit = (ctxTx, actor, action, target, detail) =>
   qRun(ctxTx, 'INSERT INTO audit(ts,actor,action,target,detail) VALUES(?,?,?,?,?)', [Date.now(), actor, action, target || '', detail || '']);
 
-function listBackups() { return []; }
-function backupNow() { return 'managed-by-turso-cloud'; }
+const backupName = /^cyber-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[a-f0-9]{8}\.db$/;
+function listBackups() {
+  if (!LOCAL_DB || !fs.existsSync(BACKUP_DIR)) return [];
+  return fs.readdirSync(BACKUP_DIR, { withFileTypes: true })
+    .filter(entry => entry.isFile() && backupName.test(entry.name))
+    .map(entry => {
+      const { size, mtimeMs: ts } = fs.statSync(path.join(BACKUP_DIR, entry.name));
+      return { name: entry.name, size, ts };
+    })
+    .sort((a, b) => b.ts - a.ts || b.name.localeCompare(a.name));
+}
+
+async function backupNow() {
+  if (!LOCAL_DB) throw 'For Turso Cloud, manage backups and restore from Turso.';
+  return serialize(async () => {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const name = `cyber-${stamp}-${crypto.randomBytes(4).toString('hex')}.db`;
+    const file = path.join(BACKUP_DIR, name);
+    const temporary = file + '.partial';
+    try {
+      await db.execute({ sql: 'VACUUM INTO ?', args: [temporary] });
+      fs.renameSync(temporary, file);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+    for (const old of listBackups().slice(BACKUP_KEEP)) fs.rmSync(path.join(BACKUP_DIR, old.name), { force: true });
+    return name;
+  });
+}
 
 // ================= game data =================
 const TICK = 20000, MAX_ENERGY = 100, AFK_CAP_MIN = 480, GANG_COST = 500, GANG_MAX = 20, PVP_COST = 15, REV_COST = 8;
@@ -184,8 +252,8 @@ const seasonId = (now = Date.now()) => Math.floor(weekId(now) / SEASON_WEEKS);
 const seasonEnd = id => weekEnd(id * SEASON_WEEKS + SEASON_WEEKS - 1);
 const dayKey = () => new Date(Date.now() + TZ * 3600e3).toISOString().slice(0, 10);
 const reward = (ctxTx, pk, r) => qRun(ctxTx, 'INSERT INTO rewards(pk,data) VALUES(?,?)', [pk, JSON.stringify(r)]);
-const pending = async pk => {
-  const res = await db.execute({ sql: 'SELECT data FROM rewards WHERE pk=?', args: [pk] });
+const pending = async (ctxTx, pk) => {
+  const res = await ctxTx.sql.execute({ sql: 'SELECT data FROM rewards WHERE pk=?', args: [pk] });
   return res.rows.map(r => JSON.parse(r.data));
 };
 
@@ -235,19 +303,18 @@ function ensure(p) {
 function refresh(p) {
   const now = Date.now(), t = Math.floor((now - p.ts) / TICK);
   if (t > 0) { p.energy = Math.min(MAX_ENERGY, p.energy + t); p.hp = Math.min(maxhp(p), p.hp + Math.ceil(maxhp(p) * 0.02) * t); p.ts += t * TICK; }
-  if (p.energy >= MAX_ENERGY) p.ts = now;
 }
 function addItem(p, k, q = 1) { p.inv[k] = (p.inv[k] || 0) + q; if (p.inv[k] <= 0) delete p.inv[k]; }
 function levelUp(p, msgs) { while (p.xp >= p.lv * 50) { p.xp -= p.lv * 50; p.lv++; p.hp = maxhp(p); msgs.push('LEVEL UP! You are now Lv' + p.lv); } }
 function note(p, t) { p.notes.push({ t, ts: Date.now() }); p.notes = p.notes.slice(-10); }
 function gview(g) { return { name: g.name, leader: g.leader, level: g.level, bank: g.bank, rep: g.rep, members: g.members.map(m => (P(m) || {}).name || m), upcost: 1000 * g.level }; }
-async function view(p) {
-  refresh(p); const g = gangOf(p), ti = tierIdx(p.rep), t = TIERS[ti], nx = TIERS[ti + 1];
-  const sesRes = await db.execute({ sql: 'SELECT COUNT(*) c FROM sessions WHERE pk=?', args: [key(p.name)] });
+async function view(p, ctxTx) {
+  const g = gangOf(p), ti = tierIdx(p.rep), t = TIERS[ti], nx = TIERS[ti + 1];
+  const sesRes = await ctxTx.sql.execute({ sql: 'SELECT COUNT(*) c FROM sessions WHERE pk=? AND last>=?', args: [key(p.name), Date.now() - SESSION_DAYS * 864e5] });
   return {
     name: p.name, admin: !!p.admin, hasRecovery: !!p.rec, sessions: Number(sesRes.rows[0].c), muted: (p.mute || 0) > Date.now(),
     title: p.titles[p.titles.length - 1] || null, lv: p.lv, xp: p.xp, need: p.lv * 50, hp: p.hp, maxhp: maxhp(p), energy: p.energy, maxenergy: MAX_ENERGY,
-    gold: p.gold, atk: atk(p), def: def(p), pvpAtk: pAtk(p), pvpDef: pDef(p), wep: p.wep, arm: p.arm, inv: p.inv, afk: p.afk, wins: p.wins,
+    tutorial: p.tutorial || null, gold: p.gold, atk: atk(p), def: def(p), pvpAtk: pAtk(p), pvpDef: pDef(p), wep: p.wep, arm: p.arm, inv: p.inv, afk: p.afk, wins: p.wins,
     rep: p.rep, tier: t.n, nextTier: nx ? { n: nx.n, min: nx.min } : null, sf: p.sf, sw: p.sw, sl: p.sl, pw: p.pw, pl: p.pl,
     career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS
   };
@@ -273,13 +340,13 @@ function setRecovery(p) { const code = newRecovery(), salt = crypto.randomBytes(
 async function newSession(ctxTx, pk) {
   const token = crypto.randomBytes(32).toString('hex'), now = Date.now();
   qRun(ctxTx, 'INSERT INTO sessions(h,pk,created,last) VALUES(?,?,?,?)', [sha(token), pk, now, now]);
-  const oldRes = await db.execute({ sql: 'SELECT h FROM sessions WHERE pk=? ORDER BY last DESC', args: [pk] });
+  const oldRes = await ctxTx.sql.execute({ sql: 'SELECT h FROM sessions WHERE pk=? ORDER BY last DESC', args: [pk] });
   oldRes.rows.slice(MAX_SESSIONS - 1).forEach(r => qRun(ctxTx, 'DELETE FROM sessions WHERE h=?', [r.h]));
   return token;
 }
 async function sessionPlayer(ctxTx, token) {
   if (!token) return null;
-  const h = sha(token), res = await db.execute({ sql: 'SELECT pk,last FROM sessions WHERE h=?', args: [h] }), r = res.rows[0], now = Date.now();
+  const h = sha(token), res = await ctxTx.sql.execute({ sql: 'SELECT pk,last FROM sessions WHERE h=?', args: [h] }), r = res.rows[0], now = Date.now();
   if (!r) return null;
   if (now - Number(r.last) > SESSION_DAYS * 864e5) { qRun(ctxTx, 'DELETE FROM sessions WHERE h=?', [h]); return null; }
   if (now - Number(r.last) > 600e3) qRun(ctxTx, 'UPDATE sessions SET last=? WHERE h=?', [now, h]);
@@ -355,6 +422,7 @@ const A = {
   afk_claim(p) {
     if (!p.afk) throw 'No active task.'; const mins = Math.min(AFK_CAP_MIN, Math.floor((Date.now() - p.afk.start) / 60000)); p.afk = null;
     const g = Math.round(mins * (1 + p.lv * 0.5)), x = Math.round(mins * (1 + p.lv * 0.3)), L = [`Task ended after ${mins} min: +${g} gold, +${x} XP.`];
+    if (mins > 0 && p.tutorial) p.tutorial.afk = true;
     p.gold += g; p.xp += x; const s = Math.floor(mins / 10), c = Math.floor(mins / 60); if (s) { addItem(p, 'scrap', s); L.push(`Found ${s}x Circuit Scrap.`); } if (c) { addItem(p, 'core', c); L.push(`Found ${c}x Jade Core.`); }
     levelUp(p, L); return { log: L };
   },
@@ -363,7 +431,10 @@ const A = {
   equip(p, b) { const it = ITEMS[b.key]; if (!it || !p.inv[b.key]) throw 'No such item.'; if (it.type === 'weapon') { if (p.wep) addItem(p, p.wep); p.wep = b.key; } else if (it.type === 'armor') { if (p.arm) addItem(p, p.arm); p.arm = b.key; } else throw 'Cannot equip.'; addItem(p, b.key, -1); return { log: ['Equipped ' + it.n] }; },
   use(p, b) {
     const it = ITEMS[b.key]; if (!it || it.type !== 'use' || !p.inv[b.key]) throw 'Cannot use.'; addItem(p, b.key, -1);
-    if (it.heal) p.hp = Math.min(maxhp(p), p.hp + it.heal); if (it.energy) p.energy = Math.min(MAX_ENERGY, p.energy + it.energy); return { log: ['Used ' + it.n] };
+    if (it.heal) {
+      if (p.tutorial && p.hp < maxhp(p)) p.tutorial.heal = true;
+      p.hp = Math.min(maxhp(p), p.hp + it.heal);
+    } if (it.energy) p.energy = Math.min(MAX_ENERGY, p.energy + it.energy); return { log: ['Used ' + it.n] };
   },
   craft(p, b) {
     const r = RECIPES[b.key]; if (!r) throw 'Unknown recipe.';
@@ -375,13 +446,13 @@ const A = {
     addItem(p, b.key, -q); qRun(ctxTx, 'INSERT INTO market(seller,item,qty,price) VALUES(?,?,?,?)', [p.name, b.key, q, pr]); return { log: ['Listed on market.'] };
   },
   async market_buy(p, b, ctxTx) {
-    const res = await db.execute({ sql: 'SELECT * FROM market WHERE id=?', args: [b.id | 0] }), m = res.rows[0];
+    const res = await ctxTx.sql.execute({ sql: 'SELECT * FROM market WHERE id=?', args: [b.id | 0] }), m = res.rows[0];
     if (!m) throw 'Listing gone.'; if (m.seller === p.name) throw 'Your own listing.';
     const cost = Number(m.price) * Number(m.qty); if (p.gold < cost) throw 'Not enough gold.'; p.gold -= cost; addItem(p, m.item, Number(m.qty));
     const s = P(m.seller); if (s) s.gold += Math.floor(cost * 0.95); qRun(ctxTx, 'DELETE FROM market WHERE id=?', [m.id]); return { log: ['Bought from market (5% tax to seller).'] };
   },
   async market_cancel(p, b, ctxTx) {
-    const res = await db.execute({ sql: 'SELECT * FROM market WHERE id=? AND seller=?', args: [b.id | 0, p.name] }), m = res.rows[0];
+    const res = await ctxTx.sql.execute({ sql: 'SELECT * FROM market WHERE id=? AND seller=?', args: [b.id | 0, p.name] }), m = res.rows[0];
     if (!m) throw 'Not found.'; addItem(p, m.item, Number(m.qty)); qRun(ctxTx, 'DELETE FROM market WHERE id=?', [m.id]); return { log: ['Listing cancelled.'] };
   },
   chat(p, b, ctxTx) {
@@ -400,13 +471,15 @@ const A = {
     t.hits = t.hits.filter(x => now - x < 3600e3); if (t.hits.length >= HITS_PER_HOUR) throw 'Target was attacked too often this hour.';
     const dk = dayKey(); if (p.day.d !== dk) p.day = { d: dk, n: 0, per: {} };
     if (p.day.n >= PVP_DAY_MAX) throw `Daily PvP limit reached (${PVP_DAY_MAX}).`; if ((p.day.per[tk] || 0) >= PVP_PER_TARGET_DAY) throw `Max ${PVP_PER_TARGET_DAY} attacks per target per day.`;
-    p.energy -= cost; p.cd[tk] = now + 300000; p.day.n++; p.day.per[tk] = (p.day.per[tk] || 0) + 1; p.sf++; if (revenge) delete p.rev[tk];
+    p.energy -= cost; p.cd[tk] = now + 300000; p.day.n++; p.day.per[tk] = (p.day.per[tk] || 0) + 1;
+    p.sf++; t.sf++; t.hits.push(now);
+    if (revenge) delete p.rev[tk];
     const gap = t.lv - p.lv, gm = gap < -2 ? 0.25 : gap > 2 ? 1.25 : 1;
     const r = duel(p, t, Math.max(t.hp, Math.floor(maxhp(t) * 0.5))), L = r.log.slice(-8); p.hp = r.ahp;
     if (revenge) L.push('Revenge match! Lower energy cost.');
     if (r.win) {
       const cap = 30 + t.lv * 10, steal = Math.floor(Math.min(Math.floor(t.gold * 0.03), cap) * gm * (revenge ? 1.5 : 1)); t.gold -= steal; p.gold += steal;
-      const rep = repGain(gap, tg); p.rep += rep; t.rep = Math.max(0, t.rep - 3); p.pw++; t.pl++; p.sw++; t.sl++; t.shield = now + SHIELD_MS; t.hits.push(now); t.rev[key(p.name)] = now + 864e5;
+      const rep = repGain(gap, tg); p.rep += rep; t.rep = Math.max(0, t.rep - 3); p.pw++; t.pl++; p.sw++; t.sl++; t.shield = now + SHIELD_MS; t.rev[key(p.name)] = now + 864e5;
       const xp = Math.round((15 + t.lv * 3) * gm); p.xp += xp; L.push(`VICTORY over ${t.name}! +${steal} gold, +${xp} XP, +${rep} rep.`); if (gm < 1) L.push('(Reduced rewards: target is much lower level.)');
       note(t, `${p.name} (Lv${p.lv}) defeated you and took ${steal} gold. You may take revenge for 24h at half energy.`);
       const pg = gangOf(p), tgg = gangOf(t); if (pg && tgg && pg !== tgg) pg.rep++;
@@ -432,7 +505,7 @@ const A = {
   gang_kick(p, b) { const g = gangOf(p); if (!g || g.leader !== p.name) throw 'Leader only.'; const t = P(b.name); if (!t || t.gang !== p.gang || t === p) throw 'Invalid member.'; g.members = g.members.filter(m => m !== t.name); t.gang = null; note(t, 'You were kicked from ' + g.name); return { log: ['Kicked ' + t.name] }; },
   gang_transfer(p, b) { const g = gangOf(p); if (!g || g.leader !== p.name) throw 'Leader only.'; const t = P(b.name); if (!t || t.gang !== p.gang || t === p) throw 'Invalid member.'; g.leader = t.name; return { log: ['Leadership passed to ' + t.name] }; },
   async claim(p, b, ctxTx) {
-    const k = key(p.name), R = await pending(k); if (!R.length) throw 'No rewards to claim.'; let g = 0, c = 0; R.forEach(r => { g += r.gold; c += r.core; });
+    const k = key(p.name), R = await pending(ctxTx, k); if (!R.length) throw 'No rewards to claim.'; let g = 0, c = 0; R.forEach(r => { g += r.gold; c += r.core; });
     p.gold += g; addItem(p, 'core', c); qRun(ctxTx, 'DELETE FROM rewards WHERE pk=?', [k]); return { log: [`Rewards claimed (${R.length}): +${g} gold, +${c} Jade Core.`] };
   }
 };
@@ -457,13 +530,18 @@ const ACC = {
 
 // ---- admin actions ----
 const dur = h => h > 0 ? Date.now() + h * 3600e3 : 0;
+function adminHours(value, minimum) {
+  if (!Number.isInteger(value) || value < minimum || value > 876000) throw 'Invalid number of hours.';
+  return value;
+}
+
 const ADM = {
-  async overview() {
+  async overview(p, b, ctxTx) {
     const day = Date.now() - 864e5, all = Array.from(UP.values());
     const [mktRes, sesRes, audRes] = await Promise.all([
-      db.execute('SELECT COUNT(*) c FROM market'),
-      db.execute('SELECT COUNT(*) c FROM sessions'),
-      db.execute('SELECT ts,actor,action,target,detail FROM audit ORDER BY id DESC LIMIT 30')
+      ctxTx.sql.execute('SELECT COUNT(*) c FROM market'),
+      ctxTx.sql.execute({ sql: 'SELECT COUNT(*) c FROM sessions WHERE last>=?', args: [Date.now() - SESSION_DAYS * 864e5] }),
+      ctxTx.sql.execute('SELECT ts,actor,action,target,detail FROM audit ORDER BY id DESC LIMIT 30')
     ]);
     const stats = {
       players: all.length,
@@ -471,13 +549,12 @@ const ADM = {
       gold: all.reduce((s, x) => s + (x.gold || 0), 0),
       gangs: UG.size,
       listings: Number(mktRes.rows[0].c),
-      banned: all.filter(x => x.ban).length,
+      banned: all.filter(x => isBanned({ ...x })).length,
       sessions: Number(sesRes.rows[0].c),
-      dbMB: 0,
       season: KV.season,
       week: KV.war && KV.war.week
     };
-    return { stats, backups: listBackups(), audit: audRes.rows, announce: KV.announce };
+    return { stats, backupMode: LOCAL_DB ? 'local' : 'turso', backups: listBackups(), audit: audRes.rows, announce: KV.announce };
   },
   search(p, b) {
     const q = String(b.q || '').toLowerCase();
@@ -489,9 +566,9 @@ const ADM = {
         .map(x => ({ name: x.name, lv: x.lv, rep: x.rep, gold: x.gold, gang: x.gang, admin: !!x.admin, seen: x.seen || 0, banned: isBanned(x) ? (x.ban.until || 0) : null, reason: x.ban && x.ban.reason, muted: (x.mute || 0) > Date.now() }))
     };
   },
-  ban(p, b, ctxTx) { const t = target(p, b.name); t.ban = { until: dur(+b.hours || 0), reason: String(b.reason || '').slice(0, 100) }; qRun(ctxTx, 'DELETE FROM sessions WHERE pk=?', [key(t.name)]); audit(ctxTx, p.name, 'ban', t.name, `${+b.hours || 0}h ${t.ban.reason}`); return { ok: `Banned ${t.name}` }; },
+  ban(p, b, ctxTx) { const t = target(p, b.name); t.ban = { until: dur(adminHours(b.hours, 0)), reason: String(b.reason || '').slice(0, 100) }; qRun(ctxTx, 'DELETE FROM sessions WHERE pk=?', [key(t.name)]); audit(ctxTx, p.name, 'ban', t.name, `${+b.hours || 0}h ${t.ban.reason}`); return { ok: `Banned ${t.name}` }; },
   unban(p, b, ctxTx) { const t = target(p, b.name); delete t.ban; audit(ctxTx, p.name, 'unban', t.name); return { ok: `Unbanned ${t.name}` }; },
-  mute(p, b, ctxTx) { const t = target(p, b.name); t.mute = dur(+b.hours || 24); audit(ctxTx, p.name, 'mute', t.name, `${+b.hours || 24}h`); return { ok: `Muted ${t.name}` }; },
+  mute(p, b, ctxTx) { const t = target(p, b.name); t.mute = dur(adminHours(b.hours, 1)); audit(ctxTx, p.name, 'mute', t.name, `${+b.hours || 24}h`); return { ok: `Muted ${t.name}` }; },
   unmute(p, b, ctxTx) { const t = target(p, b.name); t.mute = 0; audit(ctxTx, p.name, 'unmute', t.name); return { ok: `Unmuted ${t.name}` }; },
   reset_pw(p, b, ctxTx) { const t = target(p, b.name); checkPw(b.password, t.name); t.salt = crypto.randomBytes(16).toString('hex'); t.hash = hashPw(b.password, t.salt); qRun(ctxTx, 'DELETE FROM sessions WHERE pk=?', [key(t.name)]); audit(ctxTx, p.name, 'reset_pw', t.name); return { ok: `Password reset for ${t.name}; tell them to change it.` }; },
   revoke(p, b, ctxTx) { const t = target(p, b.name); qRun(ctxTx, 'DELETE FROM sessions WHERE pk=?', [key(t.name)]); audit(ctxTx, p.name, 'revoke_sessions', t.name); return { ok: `Logged out ${t.name} everywhere` }; },
@@ -508,33 +585,47 @@ function warView(p) {
     mine, myGangPoints: p.gang ? w.scores[p.gang] || 0 : 0, last: KV.lastWar, joinWait: p.gang ? Math.max(0, JOIN_H * 3600e3 - (now - p.gangSince)) : 0
   };
 }
-function seasonView(p) {
-  const qualifiedPlayers = Array.from(UP.values()).filter(x => x.sf >= MIN_FIGHTS).sort((a, b) => b.rep - a.rep || b.sw - a.sw);
-  const board = qualifiedPlayers.slice(0, 20);
-  const idx = qualifiedPlayers.findIndex(x => x === p);
+async function seasonView(p, ctxTx, seasonRolled) {
+  const result = seasonRolled ? { rows: [] } : await ctxTx.sql.execute({
+    sql: `WITH ranked AS (
+      SELECT k, name, lv, gang, rep, sw, sl,
+        ROW_NUMBER() OVER (ORDER BY rep DESC, sw DESC, rowid) AS rank,
+        COUNT(*) OVER () AS qualified
+      FROM players WHERE sf>=?
+    )
+    SELECT * FROM ranked WHERE rank<=20 OR k=? ORDER BY rank`,
+    args: [MIN_FIGHTS, key(p.name)]
+  });
+  const board = result.rows.filter(row => Number(row.rank) <= 20);
+  const mine = result.rows.find(row => row.k === key(p.name));
   return {
     no: KV.season.no, endsIn: Math.max(0, seasonEnd(KV.season.id) - Date.now()), weeks: SEASON_WEEKS, minFights: MIN_FIGHTS, carry: CARRY, tiers: TIERS, rankPrizes: RANK_PRIZES, top10: TOP10_PRIZE,
-    board: board.map((x, n) => ({ rank: n + 1, name: x.name, lv: x.lv, rep: x.rep, tier: tierOf(x.rep).n, w: x.sw, l: x.sl, gang: G(x.gang) ? G(x.gang).name : null })),
-    myRank: idx >= 0 ? idx + 1 : null, qualified: qualifiedPlayers.length, last: KV.lastSeason
+    board: board.map(x => ({ rank: Number(x.rank), name: x.name, lv: x.lv, rep: x.rep, tier: tierOf(x.rep).n, w: x.sw, l: x.sl, gang: G(x.gang) ? G(x.gang).name : null })),
+    myRank: mine ? Number(mine.rank) : null, qualified: Number(result.rows[0]?.qualified || 0), last: KV.lastSeason
   };
 }
-async function stateView(p) {
-  refresh(p); const me = await view(p), mg = allowedGap(p), ti = tierIdx(p.rep), dk = dayKey();
+async function stateView(p, ctxTx, seasonRolled) {
+  const mePlayer = { ...p };
+  refresh(mePlayer);
+  const me = await view(mePlayer, ctxTx), mg = allowedGap(p), ti = tierIdx(p.rep), dk = dayKey();
   const arena = arenaRows(p, mg).map(x => {
-    refresh(x); const k = key(x.name), tg = tierIdx(x.rep) - ti, gap = x.lv - p.lv;
-    return { name: x.name, lv: x.lv, tier: tierOf(x.rep).n, tg, gang: G(x.gang) ? G(x.gang).name : null, odds: odds(p, x), win: repGain(gap, tg), lose: repLoss(gap, tg), protected: x.shield > Date.now(), cd: Math.max(0, (p.cd[k] || 0) - Date.now()), revenge: (p.rev[k] || 0) > Date.now(), left: PVP_PER_TARGET_DAY - (p.day.d === dk ? (p.day.per[k] || 0) : 0) };
+    const opponent = { ...x };
+    refresh(opponent);
+    const k = key(x.name), tg = tierIdx(x.rep) - ti, gap = x.lv - p.lv;
+    return { name: x.name, lv: x.lv, tier: tierOf(x.rep).n, tg, gang: G(x.gang) ? G(x.gang).name : null, odds: odds(mePlayer, opponent), win: repGain(gap, tg), lose: repLoss(gap, tg), protected: x.shield > Date.now(), busy: x.hits.filter(h => Date.now() - h < 3600e3).length >= HITS_PER_HOUR, cd: Math.max(0, (p.cd[k] || 0) - Date.now()), revenge: (p.rev[k] || 0) > Date.now(), left: PVP_PER_TARGET_DAY - (p.day.d === dk ? (p.day.per[k] || 0) : 0) };
   });
-  const [mktRes, chatRes, gchatRes, pend] = await Promise.all([
-    db.execute('SELECT id,seller,item AS key,qty,price FROM market ORDER BY id DESC LIMIT 100'),
-    db.execute('SELECT n,t FROM chat WHERE g IS NULL ORDER BY id DESC LIMIT 30'),
-    p.gang ? db.execute({ sql: 'SELECT n,t FROM chat WHERE g=? ORDER BY id DESC LIMIT 30', args: [p.gang] }) : Promise.resolve({ rows: [] }),
-    pending(key(p.name))
+  const [mktRes, chatRes, gchatRes, pend, rank, season] = await Promise.all([
+    ctxTx.sql.execute('SELECT id,seller,item AS key,qty,price FROM market ORDER BY id DESC LIMIT 100'),
+    ctxTx.sql.execute('SELECT n,t FROM chat WHERE g IS NULL ORDER BY id DESC LIMIT 30'),
+    p.gang ? ctxTx.sql.execute({ sql: 'SELECT n,t FROM chat WHERE g=? ORDER BY id DESC LIMIT 30', args: [p.gang] }) : Promise.resolve({ rows: [] }),
+    pending(ctxTx, key(p.name)),
+    ctxTx.sql.execute("SELECT name, lv, json_extract(data, '$.wins') AS wins FROM players ORDER BY lv DESC, xp DESC, rowid LIMIT 10"),
+    seasonView(p, ctxTx, seasonRolled)
   ]);
-  const rank = Array.from(UP.values()).sort((a, b) => b.lv - a.lv || b.xp - a.xp).slice(0, 10).map(x => ({ name: x.name, lv: x.lv, wins: x.wins }));
   const gangs = Array.from(UG.values()).sort((a, b) => b.rep - a.rep).slice(0, 10).map(g => ({ name: g.name, level: g.level, rep: g.rep, leader: g.leader, n: g.members.length, max: GANG_MAX }));
   return {
-    me, announce: KV.announce, market: mktRes.rows, shop: SHOP, mobs: MOBS, recipes: RECIPES, war: warView(p), season: seasonView(p), pending: pend,
-    chat: chatRes.rows.reverse(), gchat: gchatRes.rows.reverse(), rank, match: { gap: mg, min: MM_MIN_POOL }, arena, gangs, gangCost: GANG_COST
+    me, announce: KV.announce, market: mktRes.rows, shop: SHOP, mobs: MOBS, recipes: RECIPES, war: warView(p), season, pending: pend,
+    chat: chatRes.rows.reverse(), gchat: gchatRes.rows.reverse(), rank: rank.rows, match: { gap: mg, min: MM_MIN_POOL }, arena, gangs, gangCost: GANG_COST
   };
 }
 
@@ -553,9 +644,12 @@ async function runCli() {
       await withP(a, (p, ctxTx) => { delete p.ban; audit(ctxTx, 'cli', 'unban', p.name); });
       console.log('Unbanned', a);
     } else if (cmd === 'stats') {
-      console.log(await tx(() => ADM.overview()));
+      console.log(await tx(ctxTx => ADM.overview(null, {}, ctxTx)));
+    } else if (cmd === 'backup') {
+      console.log(await backupNow());
     } else {
-      console.log('Commands: admin grant <name> | admin revoke <name> | reset-password <name> <newpass> | unban <name> | stats');
+      console.log('Commands: admin grant <name> | admin revoke <name> | reset-password <name> <newpass> | unban <name> | stats | backup');
+      process.exit(1);
     }
   } catch (e) { console.error('Error:', e); process.exit(1); }
   process.exit(0);
@@ -563,6 +657,7 @@ async function runCli() {
 
 // ================= HTTP =================
 const cookieOf = req => { const m = (req.headers.cookie || '').match(new RegExp('(?:^|;\\s*)' + COOKIE + '=([a-f0-9]+)')); return m && m[1]; };
+const tokenOf = req => cookieOf(req) || (req.headers.authorization || '').replace('Bearer ', '');
 const clientIp = req => { if (TRUST_PROXY) { const x = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean); if (x.length) return x[x.length - 1]; } return req.socket.remoteAddress; };
 const isSecure = req => !!req.socket.encrypted || (TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https');
 const secHeaders = req => {
@@ -587,7 +682,7 @@ async function handle(req, url, b, ip, ctxTx) {
     const n = String(b.name || '').trim(); if (!/^[A-Za-z0-9_]{3,16}$/.test(n)) throw 'Name: 3-16 letters/numbers.'; if (RESERVED.includes(key(n))) throw 'That name is reserved.';
     checkPw(b.password, n); const L = (regLog.get(ip) || []).filter(t => Date.now() - t < 3600e3); if (L.length >= REG_PER_HOUR) throw 'Too many registrations from this network. Try later.';
     if (P(n)) throw 'Name taken.'; const salt = crypto.randomBytes(16).toString('hex');
-    const p = { name: n, salt, hash: hashPw(b.password, salt), lv: 1, xp: 0, hp: 115, gold: 50, energy: MAX_ENERGY, ts: Date.now(), wep: null, arm: null, inv: { tea: 2 }, afk: null, wins: 0, created: Date.now(), seen: Date.now() }; ensure(p);
+    const p = { name: n, salt, hash: hashPw(b.password, salt), lv: 1, xp: 0, hp: 115, gold: 50, energy: MAX_ENERGY, ts: Date.now(), wep: null, arm: null, inv: { tea: 2 }, afk: null, tutorial: { heal: false, afk: false }, wins: 0, created: Date.now(), seen: Date.now() }; ensure(p);
     const code = setRecovery(p); UP.set(key(n), p); L.push(Date.now()); regLog.set(ip, L); ex.cookie = setCookie(req, await newSession(ctxTx, key(n))); return [200, { recovery: code }, ex];
   }
   if (url === '/api/login') {
@@ -607,29 +702,42 @@ async function handle(req, url, b, ip, ctxTx) {
   }
   if (url === '/api/logout') { const t = cookieOf(req); if (t) qRun(ctxTx, 'DELETE FROM sessions WHERE h=?', [sha(t)]); ex.cookie = setCookie(req, '', true); return [200, { ok: true }, ex]; }
 
-  const tok = cookieOf(req) || (req.headers.authorization || '').replace('Bearer ', '');
+  const tok = tokenOf(req);
   const p = await sessionPlayer(ctxTx, tok); if (!p) return [401, { error: 'Please login.' }, { cookie: tok ? setCookie(req, '', true) : undefined }];
   if (isBanned(p)) { qRun(ctxTx, 'DELETE FROM sessions WHERE pk=?', [key(p.name)]); return [403, { error: 'Account banned.' }, { cookie: setCookie(req, '', true) }]; }
   if (Date.now() - (p.seen || 0) > 60000) p.seen = Date.now();
-  const ctx = { h: sha(tok) }; rollover(ctxTx);
+  const ctx = { h: sha(tok) };
+  const seasonRolled = KV.season?.id !== seasonId();
+  rollover(ctxTx);
+  await flushSql(ctxTx);
 
-  if (url === '/api/state') return [200, await stateView(p), ex];
+  if (url === '/api/state') return [200, await stateView(p, ctxTx, seasonRolled), ex];
+  if (url === '/api/admin/backup') return p.admin ? [200, {}, { backup: true }] : [403, { error: 'Forbidden' }, ex];
   let m = url.match(/^\/api\/do\/(\w+)$/);
-  if (m && A[m[1]]) { refresh(p); const r = await A[m[1]](p, b, ctxTx); return [200, { ...r, me: await view(p) }, ex]; }
+  if (m && Object.hasOwn(A, m[1])) {
+    refresh(p);
+    if (p.energy >= MAX_ENERGY) p.ts = Date.now();
+    const result = await A[m[1]](p, b, ctxTx);
+    await flushSql(ctxTx);
+    return [200, { ...result, me: await view(p, ctxTx) }, ex];
+  }
   if ((m = url.match(/^\/api\/account\/(\w+)$/))) {
-    if (!ACC[m[1]]) return [404, { error: 'Unknown' }, ex];
-    const r = await ACC[m[1]](p, b, ctx, ctxTx); if (r.clear) ex.cookie = setCookie(req, '', true); return [200, { ...r, me: await view(p) }, ex];
+    if (!Object.hasOwn(ACC, m[1])) return [404, { error: 'Unknown' }, ex];
+    const r = await ACC[m[1]](p, b, ctx, ctxTx); if (r.clear) ex.cookie = setCookie(req, '', true); await flushSql(ctxTx); const display = { ...p }; refresh(display); return [200, { ...r, me: await view(display, ctxTx) }, ex];
   }
   if ((m = url.match(/^\/api\/admin\/(\w+)$/))) {
     if (!p.admin) return [403, { error: 'Forbidden' }, ex];
-    if (m[1] === 'backup') return [200, { ok: 'Backup managed automatically by Turso Cloud.' }, ex];
-    if (!ADM[m[1]]) return [404, { error: 'Unknown' }, ex];
+    if (!Object.hasOwn(ADM, m[1])) return [404, { error: 'Unknown' }, ex];
     return [200, await ADM[m[1]](p, b, ctxTx), ex];
   }
   return [404, { error: 'Unknown' }, ex];
 }
 
-const rate = {};
+const rate = Object.create(null);
+setInterval(() => {
+  const cutoff = Date.now() - 1000;
+  for (const ip in rate) if (rate[ip].at(-1) < cutoff) delete rate[ip];
+}, 60000).unref();
 function app(req, res) {
   const ip = clientIp(req), now = Date.now();
   if (FORCE_HTTPS && !isSecure(req)) { res.writeHead(301, { Location: 'https://' + (req.headers.host || '') + req.url }); return res.end(); }
@@ -640,16 +748,38 @@ function app(req, res) {
     if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) { res.writeHead(404, secHeaders(req)); return res.end(); }
     res.writeHead(200, { ...secHeaders(req), 'Content-Type': fp.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/plain' }); return res.end(fs.readFileSync(fp));
   }
-  if (req.method !== 'POST' && url !== '/api/state') return reply(req, res, 405, { error: 'Method not allowed' });
+  const download = req.method === 'GET' && url.match(/^\/api\/admin\/backup\/([^/]+)$/);
+  if (download && req.headers['x-requested-with'] !== 'cd') return reply(req, res, 403, { error: 'Bad request' });
+  if (req.method !== 'POST' && !(req.method === 'GET' && (url === '/api/state' || download))) return reply(req, res, 405, { error: 'Method not allowed' });
   if (req.method === 'POST' && req.headers['x-requested-with'] !== 'cd') return reply(req, res, 403, { error: 'Bad request' });
   let body = ''; req.on('data', d => { body += d; if (body.length > 1e4) req.destroy(); });
   req.on('end', async () => {
     try {
       const b = body ? JSON.parse(body) : {};
-      const [c, o, ex] = await tx(ctxTx => handle(req, url, b, ip, ctxTx));
+      const stateToken = url === '/api/state' ? tokenOf(req) : undefined;
+      if (url === '/api/state' && !stateToken) return reply(req, res, 401, { error: 'Please login.' });
+      const [c, o, ex] = await tx(ctxTx => handle(req, download ? '/api/admin/backup' : url, b, ip, ctxTx), stateToken);
+      if (ex?.backup) {
+        if (download) {
+          const name = download[1];
+          if (!LOCAL_DB || !backupName.test(name)) return reply(req, res, 404, { error: 'Backup not found.' });
+          const stream = fs.createReadStream(path.join(BACKUP_DIR, name));
+          stream.once('error', () => {
+            if (res.headersSent) res.destroy();
+            else reply(req, res, 404, { error: 'Backup not found.' });
+          });
+          res.once('close', () => stream.destroy());
+          stream.once('open', () => {
+            res.writeHead(200, { ...secHeaders(req), 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${name}"` });
+            stream.pipe(res);
+          });
+          return;
+        }
+        return reply(req, res, 200, { ok: 'Created ' + await backupNow() });
+      }
       reply(req, res, c, o, ex || {});
     } catch (e) {
-      reply(req, res, 400, { error: typeof e === 'string' ? e : 'Bad request' });
+      reply(req, res, typeof e === 'string' || e instanceof SyntaxError ? 400 : 503, { error: typeof e === 'string' ? e : e instanceof SyntaxError ? 'Invalid JSON' : 'Game service is temporarily unavailable.' });
       if (typeof e !== 'string') console.error(e);
     }
   });
@@ -660,6 +790,9 @@ function app(req, res) {
   if (process.argv[2]) return runCli();
   await tx(rollover);
   setInterval(() => tx(rollover).catch(console.error), 60000);
+  if (LOCAL_DB && Number.isFinite(BACKUP_HOURS) && BACKUP_HOURS > 0) {
+    setInterval(() => backupNow().catch(console.error), Math.max(1000, Math.min(2147483647, BACKUP_HOURS * 3600e3))).unref();
+  }
 
   let server;
   if (TLS_CERT && TLS_KEY) {

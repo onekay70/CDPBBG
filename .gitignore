@@ -4,3 +4,8 @@ node_modules/
 *.db-shm
 *.db-wal
 backups/
+.DS_Store
+.env.*
+!.env.example
+dump.sql
+*.migrated

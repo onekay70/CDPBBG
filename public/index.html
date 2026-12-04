@@ -1,7 +1,10 @@
-<!DOCTYPE html><html lang="ms"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cyber Dynasty 赛博王朝</title>
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cyber Dynasty 赛博王朝</title>
 <style>
 body{margin:0;background:#07040f;color:#d8ccff;font:14px/1.5 "Courier New",monospace;display:flex;justify-content:center}
-#app{width:min(900px,100%);padding:8px}
+#app{width:min(900px,100%);min-width:0;box-sizing:border-box;padding:8px}
+.table-scroll{max-width:100%;overflow-x:auto}
+.connection-message{margin:6px 0;padding:8px;border:1px solid #ffd166}
+button:focus-visible,a:focus-visible{outline:2px solid #ffd166;outline-offset:3px}
 h1{color:#ff2e63;text-shadow:0 0 10px #ff2e63;text-align:center;margin:6px 0;letter-spacing:5px}h1 small{display:block;color:#ffd166;font-size:12px;letter-spacing:10px}
 .box{border:1px solid #08d9d6;background:#0d0720;padding:8px;margin:6px 0}
 .bar{height:10px;background:#000;border:1px solid #333;margin:2px 0 6px}.bar i{display:block;height:100%}
@@ -9,29 +12,139 @@ nav{display:flex;flex-wrap:wrap;gap:4px}
 button,input,select{background:#1a0b33;color:#08d9d6;border:1px solid #08d9d6;padding:6px 10px;font:inherit}button{cursor:pointer}button:hover:not(:disabled){background:#08d9d6;color:#000}button:disabled{opacity:.35;cursor:not-allowed}
 nav button.on,button.on{background:#ff2e63;color:#fff;border-color:#ff2e63}
 #log{height:110px;overflow:auto;color:#ffd166}.g{color:#ffd166}.r{color:#ff2e63}.m{color:#7a6aa8}.ok{color:#3dff8f}table{width:100%;border-collapse:collapse}td,th{padding:3px;border-bottom:1px solid #2a1850;text-align:left}
-tr.me td{background:#2a1850}.row{display:flex;gap:8px;flex-wrap:wrap}.row>div{flex:1;min-width:230px}.ban{border-color:#3dff8f;color:#3dff8f}.ann{border-color:#ffd166;color:#ffd166}
+tr.me td{background:#2a1850}.row{display:flex;gap:8px;flex-wrap:wrap}.row>div{flex:1;min-width:min(230px,100%)}.ban{border-color:#3dff8f;color:#3dff8f}.ann{border-color:#ffd166;color:#ffd166}
 .code{font-size:20px;letter-spacing:3px;color:#3dff8f;background:#000;padding:8px;text-align:center;user-select:all}
-</style></head><body><div id="app"><h1>CYBER DYNASTY<small>赛 博 王 朝</small></h1><div id="main"></div></div>
+</style></head><body><div id="app"><h1>CYBER DYNASTY<small>赛 博 王 朝</small></h1><div id="connection" role="status" hidden></div><div id="main">Connecting to Cyber Dynasty…</div></div>
 <script>
 let S=null,tab='hunt',chan='global',logs=[],AD=null,ADQ=[],authMode='login',noRec=null;
+let sessionVersion=0, stateRequest=null, retryState, retryDelay=1500, accountBusy=false;
+const defaultPoll=15000;
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function raw(u,b,method){const r=await fetch('/api/'+u,{method:method||(b?'POST':'GET'),credentials:'same-origin',headers:{'Content-Type':'application/json','X-Requested-With':'cd'},body:b?JSON.stringify(b):undefined});let j={};try{j=await r.json()}catch{}return{r,j}}
-async function api(u,b){const{r,j}=await raw(u,b);if(!r.ok){if(r.status===401||(r.status===403&&/banned/i.test(j.error||''))){S=null;login(r.status===403?esc(j.error):'');throw'auth'}throw j.error||'Error'}return j}
+async function raw(u,b,method){
+ const r=await fetch('/api/'+u,{method:method||(b?'POST':'GET'),credentials:'same-origin',headers:{'Content-Type':'application/json','X-Requested-With':'cd'},body:b?JSON.stringify(b):undefined});
+ let j={};try{j=await r.json()}catch{}
+ return {r,j};
+}
+function connection(message){
+ const target=$('connection');
+ target.hidden=!message;
+ target.className=message?'connection-message':'';
+ target.replaceChildren();
+ if(!message)return;
+ target.append(document.createTextNode(message+' '));
+ const button=document.createElement('button');
+ button.textContent='Retry';
+ button.addEventListener('click',()=>load());
+ target.append(button);
+}
+function resetSession(){
+ sessionVersion++;
+ stateRequest=null;
+ S=null; tab='hunt'; chan='global'; logs=[]; AD=null; ADQ=[]; noRec=null;
+ clearTimeout(retryState); retryDelay=1500;
+ connection('');
+}
+async function api(u,b){
+ const version=sessionVersion;
+ const {r,j}=await raw(u,b);
+ if(version!==sessionVersion)throw 'stale';
+ if(!r.ok){
+  if(r.status===401||(r.status===403&&/banned/i.test(j.error||''))){
+   resetSession();authMode='login';login(r.status===403?j.error:'');throw 'auth';
+  }
+  throw j.error||'Request failed. Please try again.';
+ }
+ return j;
+}
 function login(msg){
- if(noRec){$('main').innerHTML=`<div class="box"><b>Save your recovery code!</b><p>This is the ONLY way to recover your account if you forget your password. It is shown once. Write it down or save it in a password manager.</p><div class=code>${esc(noRec)}</div><br><button onclick="noRec=null;load()">I saved it — enter the game</button></div>`;return}
+ if(noRec){$('main').innerHTML=`<div class="box"><b>Save your recovery code!</b><p>Keep this code somewhere safe. You will need it to reset your password if you forget it.</p><div class=code>${esc(noRec)}</div><br><button onclick="noRec=null;$('main').textContent='Loading your game…';load()">I saved it — enter the game</button></div>`;return}
  const reg=authMode==='register',rec=authMode==='recover';
- $('main').innerHTML=`<div class="box"><b>${reg?'Create account':rec?'Recover account':'Enter the Dynasty'}</b><p class="r">${msg||''}</p>Name<br><input id=n autocomplete=username><br>${rec?'Recovery code<br><input id=rc placeholder="XXXX-XXXX-XXXX-XXXX"><br>New password':'Password'} ${reg||rec?'<span class=m>(8+ characters)</span>':''}<br><input id=p type=password autocomplete="${reg||rec?'new-password':'current-password'}"><br><br>
- <button onclick="auth()">${reg?'Register':rec?'Reset password':'Login'}</button>
- ${authMode!=='login'?'<button onclick="authMode=\'login\';login()">Back</button>':'<button onclick="authMode=\'register\';login()">Register</button> <button onclick="authMode=\'recover\';login()">Forgot password?</button>'}</div>`}
-async function auth(){const body={name:$('n').value,password:$('p').value};if(authMode==='recover')body.code=$('rc').value;
- const ep=authMode==='register'?'register':authMode==='recover'?'recover':'login';const{r,j}=await raw(ep,body);if(!r.ok)return login(esc(j.error||'Error'));
- if(j.recovery)noRec=j.recovery;authMode='login';noRec?login():load()}
-async function load(){try{S=await api('state');render()}catch(e){}}
-async function act(a,b={}){try{const r=await api('do/'+a,b);(r.log||[]).forEach(l=>logs.push(esc(l)));logs=logs.slice(-60);S.me=r.me;await load()}catch(e){if(e!=='auth'){logs.push('<span class=r>'+esc(e)+'</span>');render()}}}
-async function acc(a,b={}){try{const r=await api('account/'+a,b);if(r.log)r.log.forEach(l=>logs.push(esc(l)));if(r.recovery){noRec=r.recovery;login();return}await load()}catch(e){if(e!=='auth'){logs.push('<span class=r>'+esc(e)+'</span>');render()}}}
-async function adm(a,b={}){try{const r=await api('admin/'+a,b);if(r.ok)logs.push('<span class=ok>'+esc(r.ok)+'</span>');if(a==='search'){ADQ=r.players}else if(a==='overview'){AD=r}else await admLoad();render()}catch(e){if(e!=='auth'){logs.push('<span class=r>'+esc(e)+'</span>');render()}}}
+ $('main').innerHTML=`<form class="box" id="loginForm"><b>${reg?'Create account':rec?'Recover account':'Enter the Dynasty'}</b><p class="r" role="status" id="loginStatus">${esc(msg||'')}</p><label for="n">Name</label><br><input id=n autocomplete=username required><br>${rec?'<label for="rc">Recovery code</label><br><input id=rc placeholder="XXXX-XXXX-XXXX-XXXX" required><br>':''}<label for="p">${rec?'New password':'Password'}</label> ${reg||rec?'<span class=m>(8+ characters)</span>':''}<br><input id=p type=password autocomplete="${reg||rec?'new-password':'current-password'}" required><br><br>
+ <button type="submit">${reg?'Register':rec?'Reset password':'Login'}</button>
+ ${authMode!=='login'?'<button type="button" onclick="authMode=&quot;login&quot;;login()">Back</button>':'<button type="button" onclick="authMode=&quot;register&quot;;login()">Register</button> <button type="button" onclick="authMode=&quot;recover&quot;;login()">Forgot password?</button>'}</form>`;
+ $('loginForm').addEventListener('submit',event=>{event.preventDefault();void auth()});
+}
+async function auth(){
+ if(accountBusy)return;
+ accountBusy=true;
+ const form=$('loginForm'), button=form.querySelector('button[type=submit]');
+ button.disabled=true;
+ const body={name:$('n').value,password:$('p').value};
+ if(authMode==='recover')body.code=$('rc').value;
+ const ep=authMode==='register'?'register':authMode==='recover'?'recover':'login';
+ try{
+  const {r,j}=await raw(ep,body);
+  if(!r.ok)throw j.error||'Could not sign in. Try again.';
+  resetSession();
+  noRec=j.recovery||null;authMode='login';
+  if(noRec)login();
+  else {$('main').textContent='Loading your game…';await load()}
+ }catch(e){if(form.isConnected)$('loginStatus').textContent=e.message||e}
+ finally{button.disabled=false;accountBusy=false}
+}
+function load(){
+ if(noRec)return Promise.resolve();
+ clearTimeout(retryState);
+ if(stateRequest)return stateRequest;
+ const version=sessionVersion;
+ stateRequest=(async()=>{
+  try{
+   const snapshot=await api('state');
+   if(version!==sessionVersion)return;
+   if(!snapshot.me)throw new Error('Invalid game state.');
+   S=snapshot;connection('');retryDelay=1500;
+   if(!editing())render();
+  }catch(e){
+   if(version!==sessionVersion||e==='auth'||e==='stale')return;
+   if(!S)$('main').textContent='Connecting to Cyber Dynasty…';
+   connection('Cannot refresh the game right now.');
+   retryState=setTimeout(()=>{if(!document.hidden)load()},retryDelay);
+   retryDelay=Math.min(retryDelay*2,30000);
+  }finally{if(version===sessionVersion)stateRequest=null}
+ })();
+ return stateRequest;
+}
+const editing=()=>document.activeElement?.matches('input, textarea, select');
+function actionError(e){
+ if(e==='auth'||e==='stale')return;
+ logs.push('<span class=r>'+esc(e.message||e)+'</span>');
+ logs=logs.slice(-60);render();
+}
+async function act(a,b={}){
+ try{
+  if(stateRequest)await stateRequest;
+  if(!S)return;
+  const r=await api('do/'+a,b);
+  (r.log||[]).forEach(l=>logs.push(esc(l)));
+  logs=logs.slice(-60);S.me=r.me;await load();
+ }catch(e){actionError(e)}
+}
+async function acc(a,b={}){
+ try{
+  const r=await api('account/'+a,b);
+  if(r.log)r.log.forEach(l=>logs.push(esc(l)));
+  if(r.clear){resetSession();authMode='login';login();return}
+  if(r.recovery){noRec=r.recovery;login();return}
+  await load();
+ }catch(e){actionError(e)}
+}
+async function adm(a,b={}){
+ try{
+  const r=await api('admin/'+a,b);
+  if(r.ok)logs.push('<span class=ok>'+esc(r.ok)+'</span>');
+  if(a==='search')ADQ=r.players;
+  else if(a==='overview')AD=r;
+  else await admLoad();
+  render();
+ }catch(e){actionError(e)}
+}
 async function admLoad(){AD=await api('admin/overview',{})}
-async function logout(){await raw('logout',{});S=null;authMode='login';login()}
+async function logout(){
+ try{
+  await api('logout',{});
+  resetSession();authMode='login';login();
+ }catch(e){actionError(e)}
+}
 async function dl(name){const r=await fetch('/api/admin/backup/'+encodeURIComponent(name),{credentials:'same-origin',headers:{'X-Requested-With':'cd'}});if(!r.ok)return alert('Download failed');const u=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=u;a.download=name;a.click();URL.revokeObjectURL(u)}
 const bar=(v,m,c)=>`<div class=bar><i style="width:${Math.min(100,v/m*100)}%;background:${c}"></i></div>`;
 const have=(m,k,q)=>k==='gold'?m.gold>=q:(m.inv[k]||0)>=q;
@@ -42,18 +155,42 @@ const dt=t=>t?new Date(t).toISOString().slice(0,16).replace('T',' '):'-';
 function chatBox(list,ch){return `<div style="height:160px;overflow:auto">${list.map(c=>`<div><span class=g>${esc(c.n)}</span>: ${esc(c.t)}</div>`).join('')}</div><input id=cm style="width:70%" maxlength=200> <button onclick="act('chat',{msg:$('cm').value,ch:'${ch}'})">Send</button>`}
 function pw(){const o=prompt('Current password?');if(!o)return;const n=prompt('New password (8+ characters)?');if(n)acc('change_password',{old:o,new:n})}
 function newRec(){const p=prompt('Enter your password to generate a new recovery code (the old one stops working):');if(p)acc('new_recovery',{password:p})}
-function admAct(a,name){const x={name};if(a==='ban'){x.hours=+prompt('Hours (0 = permanent)?','24');x.reason=prompt('Reason?')||''}else if(a==='mute'){x.hours=+prompt('Hours?','24')}else if(a==='reset_pw'){x.password=prompt('Temporary password (8+ chars)?');if(!x.password)return}else if(a==='grant_gold'){x.amount=+prompt('Gold amount (negative to remove)?');x.reason=prompt('Reason?')||''}
- adm(a,x)}
+function admAct(a,name){
+ const x={name};
+ if(a==='ban'||a==='mute'){
+  const raw=prompt(a==='ban'?'Hours (0 = permanent)?':'Hours?','24');
+  if(raw===null||!raw.trim())return;
+  x.hours=Number(raw);
+  if(!Number.isInteger(x.hours)||x.hours<(a==='ban'?0:1)){alert('Enter a valid number of hours.');return}
+  if(a==='ban'){
+   if(x.hours===0&&!confirm(`Permanently ban ${name}?`))return;
+   const reason=prompt('Reason?');
+   if(reason===null)return;
+   x.reason=reason;
+  }
+ }else if(a==='reset_pw'){
+  x.password=prompt('Temporary password (8+ chars)?');
+  if(!x.password)return;
+ }else if(a==='grant_gold'){
+  const amount=prompt('Gold amount (negative to remove)?');
+  if(amount===null||!amount.trim())return;
+  x.amount=Number(amount);
+  const reason=prompt('Reason?');
+  if(reason===null)return;
+  x.reason=reason;
+ }
+ adm(a,x);
+}
 function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
  const tabs=['hunt','afk','arena','season','war','gang','craft','shop','bag','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
- if(tab==='hunt')body=`<b>Hunt NPCs</b> (10 energy each)<table>${S.mobs.map((x,i)=>`<tr><td>${x.n}</td><td>Lv${x.lv}</td><td>HP ${x.hp}</td><td>ATK ${x.atk}</td><td><button ${x.lv>m.lv+2||m.afk?'disabled':''} onclick="act('hunt',{mob:${i}})">Fight</button></td></tr>`).join('')}</table>`;
+ if(tab==='hunt')body=`<b>Hunt NPCs</b> (10 energy each)<table>${S.mobs.map((x,i)=>`<tr><td>${x.n}</td><td>Lv${x.lv}</td><td>HP ${x.hp}</td><td>ATK ${x.atk}</td><td><button ${x.lv>m.lv+2||m.afk||m.energy<10||m.hp<m.maxhp*0.2?'disabled':''} onclick="act('hunt',{mob:${i}})">${x.lv>m.lv+2?'Need Lv'+(x.lv-2):m.afk?'On AFK task':m.energy<10?'Need 10 energy':m.hp<m.maxhp*0.2?'HP below 20%':'Fight'}</button></td></tr>`).join('')}</table>`;
  if(tab==='afk'){const mins=m.afk?Math.min(480,Math.floor((Date.now()-m.afk.start)/60000)):0;body=`<b>AFK Task: Net-Run</b><p>Runs even when you are offline (max 8h). Longer runs also find Circuit Scrap and Jade Cores.</p>`+(m.afk?`<p>Running for <b>${mins}</b> min. Estimated: <span class=g>${Math.round(mins*(1+m.lv*.5))} gold</span>, ${Math.round(mins*(1+m.lv*.3))} XP.</p><button onclick="act('afk_claim')">Claim &amp; Stop</button>`:`<button onclick="act('afk_start')">Start Task</button>`)}
  if(tab==='craft')body=`<b>Fabricator 工坊</b> — turn salvage into gear<table>${Object.entries(S.recipes).map(([k,r])=>{const ok=Object.entries(r).every(([a,q])=>have(m,a,q));const it=I[k];
   return`<tr><td>${it.n}<br><span class=m>${it.type}${it.v?' +'+it.v:''}${it.heal?' +'+it.heal+'HP':''}${it.energy?' +'+it.energy+' energy':''}</span></td><td>${Object.entries(r).map(([a,q])=>`<span class="${have(m,a,q)?'':'r'}">${q} ${a==='gold'?'gold':I[a].n}</span>`).join(', ')}</td><td><button ${ok?'':'disabled'} onclick="act('craft',{key:'${k}'})">Craft</button></td></tr>`}).join('')}</table>`;
  if(tab==='arena'){const sh=m.shield>Date.now();body=`<b>PvP Arena</b> (15 energy). Season ${SN.no}: <span class=g>${m.sw}W / ${m.sl}L</span>, Rep <span class=g>${m.rep}</span> (${esc(m.tier)})${sh?' — <span class=r>You are protected</span>':''}
   <br><span class=m>Matchmaking: opponents within ±5 levels and ±${S.match.gap} tier${S.match.gap>1?'s':''} of yours${S.match.gap>1?' (range widened because fewer than '+S.match.min+' players are in your tier)':''}. ▲ = higher tier, ▼ = lower tier.</span>
   <br><span class=m>PvP power: ATK ${m.pvpAtk} / DEF ${m.pvpDef} (gear and gang bonuses count 30% in PvP). Max 3 attacks per target per day.</span>
-  <table><tr><th>Name</th><th>Lv</th><th>Tier</th><th>Gang</th><th>Odds</th><th>Win/Loss rep</th><th></th></tr>${S.arena.map(x=>`<tr><td>${esc(x.name)}</td><td>${x.lv}</td><td class=m>${esc(x.tier)} ${tg(x.tg)}</td><td>${x.gang?'['+esc(x.gang)+']':''}</td><td class="${OC[x.odds]}">${x.odds}</td><td><span class=ok>+${x.win}</span> / <span class=r>-${x.lose}</span></td><td>${x.protected?'<span class=m>protected</span>':x.cd?'<span class=m>cooldown '+Math.ceil(x.cd/1000)+'s</span>':x.left<=0?'<span class=m>daily limit</span>':`<button onclick="act('pvp',{target:'${esc(x.name)}'})">${x.revenge?'Revenge (8e)':'Attack'}</button>`}</td></tr>`).join('')||'<tr><td colspan=7>No opponents in range</td></tr>'}</table>
+  <table><tr><th>Name</th><th>Lv</th><th>Tier</th><th>Gang</th><th>Odds</th><th>Win/Loss rep</th><th></th></tr>${S.arena.map(x=>`<tr><td>${esc(x.name)}</td><td>${x.lv}</td><td class=m>${esc(x.tier)} ${tg(x.tg)}</td><td>${x.gang?'['+esc(x.gang)+']':''}</td><td class="${OC[x.odds]}">${x.odds}</td><td><span class=ok>+${x.win}</span> / <span class=r>-${x.lose}</span></td><td>${x.protected?'<span class=m>protected</span>':x.busy?'<span class=m>hourly limit</span>':x.cd?'<span class=m>cooldown '+Math.ceil(x.cd/1000)+'s</span>':x.left<=0?'<span class=m>daily limit</span>':`<button onclick="act('pvp',{target:'${esc(x.name)}'})">${x.revenge?'Revenge (8e)':'Attack'}</button>`}</td></tr>`).join('')||'<tr><td colspan=7>No opponents in range</td></tr>'}</table>
   <p><b>Recent attacks on you</b></p>${m.notes.slice().reverse().map(n=>`<div class=m>${esc(n.t)}</div>`).join('')||'<div class=m>None</div>'}`}
  if(tab==='season'){const nx=m.nextTier;body=`<b>Season ${SN.no} 赛季</b> — ends in <span class=g>${dur(SN.endsIn)}</span> (${SN.weeks}-week seasons)
   <p>Your tier: <span class=g>${esc(m.tier)}</span> — Rep <span class=g>${m.rep}</span>${nx?` (next: ${esc(nx.n)} at ${nx.min})`:' (max tier)'}${nx?bar(m.rep,nx.min,'#ffd166'):''}
@@ -84,20 +221,28 @@ function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
   <p>Recovery code: ${m.hasRecovery?'<span class=ok>set</span>':'<span class=r>not set</span>'} <span class=m>— lets you reset a forgotten password. Generating a new one invalidates the old one.</span></p>
   <button onclick="pw()">Change password</button> <button onclick="newRec()">New recovery code</button> <button onclick="if(confirm('Log out of all devices, including this one?'))acc('logout_all')">Log out everywhere</button>`;
  if(tab==='admin'&&m.admin){if(!AD){admLoad().then(render).catch(()=>{});body='Loading…'}else{const st=AD.stats;body=`<b>Admin panel</b>
-  <table><tr><td>Players</td><td>${st.players}</td><td>Active 24h</td><td>${st.active24h}</td><td>Sessions</td><td>${st.sessions}</td></tr><tr><td>Total gold</td><td>${st.gold}</td><td>Gangs</td><td>${st.gangs}</td><td>Listings</td><td>${st.listings}</td></tr><tr><td>Banned</td><td>${st.banned}</td><td>DB size</td><td>${st.dbMB} MB</td><td>Season</td><td>${st.season?st.season.no:'-'}</td></tr></table>
+  <table><tr><td>Players</td><td>${st.players}</td><td>Active 24h</td><td>${st.active24h}</td><td>Sessions</td><td>${st.sessions}</td></tr><tr><td>Total gold</td><td>${st.gold}</td><td>Gangs</td><td>${st.gangs}</td><td>Listings</td><td>${st.listings}</td></tr><tr><td>Banned</td><td>${st.banned}</td><td>Storage</td><td>${AD.backupMode==='local'?'Local SQLite':'Turso Cloud'}</td><td>Season</td><td>${st.season?st.season.no:'-'}</td></tr></table>
   <p><b>Announcement</b> ${AD.announce?'<span class=g>'+esc(AD.announce.text)+'</span>':'<span class=m>none</span>'}<br><input id=an maxlength=200 style="width:60%"> <button onclick="adm('announce',{text:$('an').value})">Set / clear</button></p>
   <p><b>Players</b> <input id=aq placeholder="search name"> <button onclick="adm('search',{q:$('aq').value})">Search</button></p>
   <table>${ADQ.map(x=>`<tr><td>${esc(x.name)}${x.admin?' 👑':''}</td><td>Lv${x.lv}</td><td>${x.gold}g</td><td class=m>${dt(x.seen)}</td><td>${x.banned!==null?'<span class=r>BANNED'+(x.banned?' until '+dt(x.banned):'')+' '+esc(x.reason||'')+'</span>':''}${x.muted?' <span class=r>muted</span>':''}</td><td>${x.admin?'':`<button onclick="admAct('${x.banned!==null?'unban':'ban'}','${esc(x.name)}')">${x.banned!==null?'Unban':'Ban'}</button> <button onclick="admAct('${x.muted?'unmute':'mute'}','${esc(x.name)}')">${x.muted?'Unmute':'Mute'}</button> <button onclick="admAct('reset_pw','${esc(x.name)}')">Reset PW</button> <button onclick="admAct('revoke','${esc(x.name)}')">Kick</button> `}<button onclick="admAct('grant_gold','${esc(x.name)}')">Gold</button></td></tr>`).join('')}</table>
-  <p><b>Backups</b> <button onclick="adm('backup',{})">Backup now</button> <span class=m>(auto every few hours, plus before each week/season rollover)</span></p>
-  <table>${AD.backups.map(b=>`<tr><td>${esc(b.name)}</td><td>${(b.size/1048576).toFixed(2)} MB</td><td class=m>${dt(b.ts)}</td><td><button onclick="dl('${esc(b.name)}')">Download</button></td></tr>`).join('')||'<tr><td>No backups yet</td></tr>'}</table>
+  ${AD.backupMode==='local'?`<p><b>Backups</b> <button onclick="adm('backup',{})">Backup now</button></p>
+  <table>${AD.backups.map(b=>`<tr><td>${esc(b.name)}</td><td>${(b.size/1048576).toFixed(2)} MB</td><td class=m>${dt(b.ts)}</td><td><button onclick="dl('${esc(b.name)}')">Download</button></td></tr>`).join('')||'<tr><td>No backups yet</td></tr>'}</table>`:'<p><b>Backups</b> — managed in Turso Cloud.</p>'}
   <p><b>Audit log</b></p><table>${AD.audit.map(a=>`<tr><td class=m>${dt(a.ts)}</td><td>${esc(a.actor)}</td><td>${esc(a.action)}</td><td>${esc(a.target)}</td><td class=m>${esc(a.detail)}</td></tr>`).join('')}</table>`}}
  const pend=S.pending.length?`<div class="box ban">🎁 ${S.pending.length} unclaimed reward(s): ${S.pending.map(r=>esc(r.label)+' ('+r.gold+'g'+(r.core?' + '+r.core+' Core':'')+')').join('; ')} <button onclick="act('claim')">Claim all</button></div>`:'';
+ const tutorial=m.tutorial && !(m.wins>0&&m.tutorial.heal&&m.tutorial.afk)
+  ? `<div class="box"><b>First missions</b><ul>
+    <li>${m.wins>0?'✓ Win your first Hunt':'Win your first Hunt'}</li>
+    <li>${m.tutorial.heal?'✓ Heal with tea':'Use tea from Bag when you have lost HP'}</li>
+    <li>${m.tutorial.afk?'✓ Finish a Net-Run':'Start a Net-Run in AFK and claim it after at least a minute'}</li>
+   </ul></div>`:'';
  const ann=S.announce?`<div class="box ann">📢 ${esc(S.announce.text)}</div>`:'';
  $('main').innerHTML=`<div class="box"><div class=row><div><b>${esc(m.name)}</b> ${m.title?'<span class=g>« '+esc(m.title)+' »</span>':''} Lv${m.lv} ${m.gang?'['+esc(m.gang.name)+']':''} &nbsp; <span class=g>${m.gold}g</span><br>ATK ${m.atk} DEF ${m.def} | <span class=g>${esc(m.tier)}</span> Rep ${m.rep}<br>Weapon: ${m.wep?I[m.wep].n:'-'} | Armor: ${m.arm?I[m.arm].n:'-'}</div>
- <div>HP ${m.hp}/${m.maxhp}${bar(m.hp,m.maxhp,'#ff2e63')}Energy ${m.energy}/${m.maxenergy}${bar(m.energy,m.maxenergy,'#08d9d6')}XP ${m.xp}/${m.need}${bar(m.xp,m.need,'#ffd166')}</div></div></div>${ann}${pend}
+ <div>HP ${m.hp}/${m.maxhp}${bar(m.hp,m.maxhp,'#ff2e63')}Energy ${m.energy}/${m.maxenergy}${bar(m.energy,m.maxenergy,'#08d9d6')}XP ${m.xp}/${m.need}${bar(m.xp,m.need,'#ffd166')}</div></div></div>${ann}${pend}${tutorial}
  ${!m.hasRecovery?'<div class="box ann">⚠ No recovery code set. Open ACCOUNT → New recovery code.</div>':''}
- <nav>${tabs.map(t=>`<button class="${t===tab?'on':''}" onclick="tab='${t}';render()">${t.toUpperCase()}</button>`).join('')}</nav><div class=box>${body}</div><div class=box id=log>${logs.join('<br>')}</div>
+ <nav>${tabs.map(t=>`<button class="${t===tab?'on':''}" onclick="tab='${t}';render()">${t.toUpperCase()}</button>`).join('')}</nav><div class=box>${body.replaceAll('<table>', '<div class=table-scroll tabindex=0 aria-label="Scrollable table"><table>').replaceAll('</table>', '</table></div>')}</div><div class=box id=log>${logs.join('<br>')}</div>
  <button onclick="logout()">Logout</button>`;$('log').scrollTop=1e9}
 function listIt(k){const q=prompt('Quantity?','1'),p=prompt('Price per item (gold)?');if(q&&p)act('market_list',{key:k,qty:+q,price:+p})}
-load().catch(()=>{});setInterval(()=>{if(S&&!['INPUT'].includes(document.activeElement.tagName))load()},5000);
+load();
+setInterval(()=>{if(S&&!document.hidden&&!editing())load()},defaultPoll);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&(S||retryState)&&!editing())load()});
 </script></body></html>
