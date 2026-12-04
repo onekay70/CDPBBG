@@ -282,6 +282,9 @@ const MOBS = [
     energy: 25, material: 'warden_fragment', gearDrops: [['neon_dragon', 2], ['jadefang', 8]]
   }
 ];
+const RAID_BOSS = { n: 'Siege Colossus', hp: 2200, atk: 34, def: 14, level: 8, energy: 20, rounds: 4 };
+const RAID_REWARD = { gold: 150, core: 1 };
+const LOADOUTS = { hunt: 'Hunt', arena: 'Arena' };
 const DAILY_CONTRACTS = {
   hunt: { title: 'Hunt Patrol', objective: 'Win 3 Hunts.', target: 3, level: 1, reward: { scrap: 3 } },
   net_run: { title: 'Net-Run Shift', objective: 'Claim a Net-Run after at least 1 minute.', target: 1, level: 1, reward: { gold: 50 } },
@@ -380,6 +383,68 @@ function recordContract(p, id, day) {
   const progress = p.dailyContracts.progress;
   progress[id] = Math.min(contract.target, (progress[id] || 0) + 1);
 }
+function fightHunt(p, mob, hp, rounds = Infinity) {
+  const weapon = ITEMS[p.wep];
+  const armor = ITEMS[p.arm];
+  const set = activeHuntSet(p);
+  const critChance = (8 + (weapon?.huntCrit || 0) + (set?.huntCrit || 0)) / 100;
+  const attack = huntAttack(p);
+  const defense = huntDefense(p);
+  const log = [`You encounter ${mob.n} (HP ${hp}).`];
+  if (set) log.push(`${set.name} set bonus active.`);
+  let enemyHp = hp;
+  for (let round = 0; enemyHp > 0 && p.hp > 0 && round < rounds; round++) {
+    let damage = Math.max(1, Math.round(attack * (0.85 + Math.random() * 0.3) - mob.def / 2));
+    const crit = Math.random() < critChance;
+    if (crit) damage = Math.round(damage * 1.6);
+    enemyHp -= damage;
+    log.push(`You hit for ${damage}${crit ? ' (CRIT)' : ''}.`);
+    if (enemyHp <= 0) break;
+    let incoming = Math.max(1, Math.round(mob.atk * (0.85 + Math.random() * 0.3) - defense / 2));
+    if (round === 0 && armor?.huntGuard) {
+      const guarded = Math.max(1, Math.round(incoming * (1 - armor.huntGuard / 100)));
+      if (guarded < incoming) log.push(`${armor.n} absorbs ${incoming - guarded} damage.`);
+      incoming = guarded;
+    }
+    p.hp = Math.max(0, p.hp - incoming);
+    log.push(`${mob.n} hits you for ${incoming}.`);
+  }
+  return { enemyHp, log };
+}
+
+function recoverHuntHp(p, log) {
+  const weapon = ITEMS[p.wep];
+  const heal = (weapon?.huntHeal || 0) + (activeHuntSet(p)?.huntHeal || 0);
+  const recovered = Math.min(heal, maxhp(p) - p.hp);
+  if (recovered > 0) {
+    p.hp += recovered;
+    log.push(`${weapon.n} restores ${recovered} HP.`);
+  }
+}
+
+function raidState(g, week) {
+  return g.raid?.week === week ? g.raid : { week, hp: RAID_BOSS.hp, contributors: [] };
+}
+
+function gangRaidView(p) {
+  const g = gangOf(p);
+  if (!g || !g.members.includes(p.name)) return null;
+  const now = Date.now();
+  const week = weekId(now);
+  const raid = raidState(g, week);
+  return {
+    boss: RAID_BOSS, reward: RAID_REWARD, gang: p.gang, week, day: dayKey(now),
+    resetsAt: weekEnd(week), hp: raid.hp, attackedToday: p.raidDay === dayKey(now),
+    contributors: [...raid.contributors].sort((a, b) => b.damage - a.damage || a.name.localeCompare(b.name))
+  };
+}
+
+function loadoutName(b) {
+  const name = b?.name;
+  if (typeof name !== 'string' || !Object.hasOwn(LOADOUTS, name)) throw 'Unknown loadout.';
+  return name;
+}
+
 function spendMaterials(p, cost) {
   const materials = Object.entries(cost);
   for (const [key, qty] of materials) {
@@ -402,7 +467,7 @@ async function view(p, ctxTx) {
     title: p.titles[p.titles.length - 1] || null, lv: p.lv, xp: p.xp, need: p.lv * 50, hp: p.hp, maxhp: maxhp(p), energy: p.energy, maxenergy: MAX_ENERGY,
     tutorial: p.tutorial || null, gold: p.gold, atk: atk(p), def: def(p), huntAtk: huntAttack(p), huntDef: huntDefense(p), pvpAtk: pAtk(p), pvpDef: pDef(p), wep: p.wep, arm: p.arm, inv: p.inv, afk: p.afk, wins: p.wins,
     rep: p.rep, tier: t.n, nextTier: nx ? { n: nx.n, min: nx.min } : null, sf: p.sf, sw: p.sw, sl: p.sl, pw: p.pw, pl: p.pl,
-    career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS, gearSets: GEAR_SETS, contracts: dailyContractsView(p)
+    career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS, gearSets: GEAR_SETS, contracts: dailyContractsView(p), loadouts: p.loadouts || {}
   };
 }
 
@@ -503,34 +568,7 @@ const A = {
     if (p.hp < maxhp(p) * 0.2) throw 'HP too low. Heal or rest.';
 
     p.energy -= energy;
-    const weapon = ITEMS[p.wep];
-    const armor = ITEMS[p.arm];
-    const set = activeHuntSet(p);
-    const critChance = (8 + (weapon?.huntCrit || 0) + (set?.huntCrit || 0)) / 100;
-    const victoryHeal = (weapon?.huntHeal || 0) + (set?.huntHeal || 0);
-    const attack = huntAttack(p);
-    const defense = huntDefense(p);
-    const log = [`You encounter ${mob.n} (HP ${mob.hp}).`];
-    if (set) log.push(`${set.name} set bonus active.`);
-    let enemyHp = mob.hp;
-    let firstHit = true;
-    while (enemyHp > 0 && p.hp > 0) {
-      let damage = Math.max(1, Math.round(attack * (0.85 + Math.random() * 0.3) - mob.def / 2));
-      const crit = Math.random() < critChance;
-      if (crit) damage = Math.round(damage * 1.6);
-      enemyHp -= damage;
-      log.push(`You hit for ${damage}${crit ? ' (CRIT)' : ''}.`);
-      if (enemyHp <= 0) break;
-      let incoming = Math.max(1, Math.round(mob.atk * (0.85 + Math.random() * 0.3) - defense / 2));
-      if (firstHit && armor?.huntGuard) {
-        const guarded = Math.max(1, Math.round(incoming * (1 - armor.huntGuard / 100)));
-        if (guarded < incoming) log.push(`${armor.n} absorbs ${incoming - guarded} damage.`);
-        incoming = guarded;
-      }
-      firstHit = false;
-      p.hp = Math.max(0, p.hp - incoming);
-      log.push(`${mob.n} hits you for ${incoming}.`);
-    }
+    const { log } = fightHunt(p, mob, mob.hp);
     if (p.hp <= 0) {
       p.hp = 1;
       const lost = Math.floor(p.gold * 0.1);
@@ -547,13 +585,7 @@ const A = {
     recordContract(p, 'hunt', contractDay);
     if (mob === CHROME_REVENANT) recordContract(p, 'revenant', contractDay);
     log.push(`Victory! +${mob.xp} XP, +${gold} gold.`);
-    if (victoryHeal > 0) {
-      const recovered = Math.min(victoryHeal, maxhp(p) - p.hp);
-      if (recovered > 0) {
-        p.hp += recovered;
-        log.push(`${weapon.n} restores ${recovered} HP.`);
-      }
-    }
+    recoverHuntHp(p, log);
     if (mob.kind) {
       if (mob.kind === 'weekly') p.wardenWinWeek = week;
       addItem(p, mob.material);
@@ -636,6 +668,9 @@ const A = {
     const upgraded = `${item.baseKey || key}+${level + 1}`;
     spendMaterials(p, cost);
     p[slot] = upgraded;
+    for (const loadout of Object.values(p.loadouts || {})) {
+      if (loadout[slot] === key) loadout[slot] = upgraded;
+    }
     return { log: [`Forge complete: ${ITEMS[upgraded].n} (+${level + 1} Hunt ${slot === 'wep' ? 'ATK' : 'DEF'}).`] };
   },
   market_list(p, b, ctxTx) {
@@ -684,6 +719,72 @@ const A = {
       levelUp(p, L);
     } else { const loss = repLoss(gap, tg); p.rep = Math.max(0, p.rep - loss); p.pl++; p.sl++; t.pw++; t.sw++; L.push(`DEFEAT. ${t.name} wins. -${loss} rep.`); note(t, `${p.name} (Lv${p.lv}) attacked you but lost.`); }
     return { log: L };
+  },
+  loadout_save(p, b) {
+    const name = loadoutName(b);
+    p.loadouts ||= {};
+    p.loadouts[name] = { wep: p.wep || null, arm: p.arm || null };
+    return { log: [`Saved ${LOADOUTS[name]} loadout.`] };
+  },
+  loadout_apply(p, b) {
+    const name = loadoutName(b);
+    const saved = p.loadouts?.[name];
+    if (!saved) throw 'Save this loadout first.';
+    for (const [slot, type] of [['wep', 'weapon'], ['arm', 'armor']]) {
+      const item = saved[slot];
+      if (item && (ITEMS[item]?.type !== type || (item !== p[slot] && !(p.inv[item] > 0)))) {
+        throw `${ITEMS[item]?.n || type} is unavailable. Check your Bag or Market.`;
+      }
+    }
+    for (const slot of ['wep', 'arm']) {
+      const item = saved[slot] || null;
+      if (p[slot] === item) continue;
+      if (p[slot]) addItem(p, p[slot]);
+      if (item) addItem(p, item, -1);
+      p[slot] = item;
+    }
+    return { log: [`Equipped ${LOADOUTS[name]} loadout.`] };
+  },
+  raid_attack(p, b, ctxTx) {
+    const g = gangOf(p);
+    if (!g || !g.members.includes(p.name)) throw 'Join a gang to take part in the Raid.';
+    const now = Date.now();
+    const week = weekId(now);
+    const day = dayKey(now);
+    if (b?.gang !== p.gang || b.week !== week || b.day !== day) throw 'The raid has changed. Refresh before attacking.';
+    if (p.lv < RAID_BOSS.level) throw `Need Lv${RAID_BOSS.level}.`;
+    if (p.raidDay === day) throw 'You have already attacked a Gang Raid today.';
+    const raid = raidState(g, week);
+    if (!raid.hp) throw 'Your gang has already cleared this raid.';
+    if (p.afk) throw 'You are busy with an AFK task.';
+    if (p.energy < RAID_BOSS.energy) throw `Not enough energy (${RAID_BOSS.energy}).`;
+    if (p.hp < maxhp(p) * 0.2) throw 'HP too low. Heal or rest.';
+
+    p.energy -= RAID_BOSS.energy;
+    p.raidDay = day;
+    const { enemyHp, log } = fightHunt(p, RAID_BOSS, raid.hp, RAID_BOSS.rounds);
+    const newHp = Math.max(0, enemyHp);
+    const damage = raid.hp - newHp;
+    raid.hp = newHp;
+    let contribution = raid.contributors.find(row => row.name === p.name);
+    if (!contribution) {
+      contribution = { name: p.name, damage: 0 };
+      raid.contributors.push(contribution);
+    }
+    contribution.damage += damage;
+    g.raid = raid;
+
+    log.push(`Raid contribution: ${damage} damage.`);
+    if (p.hp === 0) { p.hp = 1; log.push('You were knocked out. Your damage still counts.'); }
+    else recoverHuntHp(p, log);
+
+    if (raid.hp === 0) {
+      for (const { name } of raid.contributors) {
+        reward(ctxTx, key(name), { kind: 'raid', label: `Gang Raid W${week} (${g.name})`, ...RAID_REWARD });
+      }
+      log.push('Siege Colossus defeated. Contributors can claim their rewards.');
+    }
+    return { log };
   },
   gang_create(p, b) {
     const n = String(b.name || '').trim(); if (p.gang) throw 'Already in a gang.'; if (!/^[A-Za-z0-9_ ]{3,16}$/.test(n)) throw 'Gang name: 3-16 letters/numbers.';
@@ -825,7 +926,7 @@ async function stateView(p, ctxTx, seasonRolled) {
     me, announce: KV.announce, market: mktRes.rows, shop: SHOP, mobs: MOBS.filter(mob => !mob.kind),
     specialHunts: MOBS.map((mob, index) => mob.kind ? specialHunt(mob, index) : null).filter(Boolean),
     weeklyHunt: { cleared: p.wardenWinWeek === huntWeek, resetsAt: weekEnd(huntWeek) },
-    recipes: RECIPES, forgeCosts: FORGE_COSTS, war: warView(p), season, pending: pend,
+    recipes: RECIPES, forgeCosts: FORGE_COSTS, gangRaid: gangRaidView(p), war: warView(p), season, pending: pend,
     chat: chatRes.rows.reverse(), gchat: gchatRes.rows.reverse(), rank: rank.rows, match: { gap: mg, min: MM_MIN_POOL }, arena, gangs, gangCost: GANG_COST
   };
 }

@@ -79,3 +79,11 @@ Open **Contracts** to see your progress and claim each reward once per game day.
 | Revenant Bounty | Defeat Chrome Revenant (level 8+) | 1 Elite Alloy in addition to the Hunt loot |
 
 Contracts reset at midnight in the game's configured timezone. Hunt victories count on the day the player wins. Net-Runs count on the day the player claims the run. Unclaimed contract rewards expire at the reset. Progress is tracked from this release onward and uses the existing player data without a database migration.
+
+## Gang Raid and loadouts
+
+- **Gang → Gang Raid** opens Siege Colossus. Each gang has a shared 2,200 HP boss that resets with Gang War. Members at level 8+ can make one 20-energy attempt per game day across all gangs. An attempt allows up to four combat rounds. Damage persists even if the player is knocked out.
+- Raids use Hunt gear stats, Forge upgrades and set perks. Victory-heal gear can restore HP after a survived attempt. A raid attempt does not count as a Solo Hunt for Daily Contracts.
+- When a gang clears the raid, everyone who dealt damage to that boss receives 150 gold and 1 Jade Core in the shared reward inbox. Claim the reward there once. Earned rewards do not expire at weekly reset.
+- **Loadouts** has two slots, Hunt and Arena. Equip your preferred weapon and armor, select **Save current gear**, then apply the preset from Loadouts or its matching combat tab. Applying swaps both equipment slots into place. Saved Forge tiers keep their identity. A preset that references equipment listed on the Market or sold must be updated or the gear returned to the Bag before applying.
+- Existing player and gang data can be reused without a database migration.

@@ -29,6 +29,15 @@ tr.me td{background:#2a1850}.row{display:flex;gap:8px;flex-wrap:wrap}.row>div{fl
 .contract-card h3,.contract-card p{margin:0}
 .contract-card progress{width:100%;accent-color:#08d9d6}
 .contract-card button{margin-top:auto}
+.raid-panel{margin:14px 0;padding:12px;background:#120a23;border:1px solid #533777}
+.raid-panel h2{margin-top:0}
+.raid-panel progress{width:100%;accent-color:#ff2e63}
+.raid-panel .raid-roster{margin-top:10px}
+.loadout-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:10px}
+.loadout-card{padding:12px;background:#120a23;border:1px solid #533777}
+.loadout-card h3{margin:0 0 8px}
+.loadout-actions{display:flex;flex-wrap:wrap;gap:6px}
+.quick-loadout{margin:0 0 10px}
 .forge-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:10px}
 .forge-slot{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;background:#120a23;border:1px solid #533777}
 .forge-slot h3,.forge-slot p,.forge-slot ul{margin:0}
@@ -269,6 +278,45 @@ function contractsPanel(player){
    </section>`;
   }).join('')}</div>`;
 }
+function loadoutMissing(player, saved) {
+ return ['wep','arm'].map(slot=>saved[slot] && saved[slot]!==player[slot] && !player.inv[saved[slot]]
+  ? player.items[saved[slot]]?.n || 'Unknown item' : null).filter(Boolean);
+}
+function loadoutButton(player, name, label) {
+ const saved=player.loadouts[name];
+ if(!saved)return '';
+ const missing=loadoutMissing(player,saved);
+ const equipped=player.wep===saved.wep && player.arm===saved.arm;
+ return `<button ${missing.length||equipped?'disabled':''} onclick="act('loadout_apply',{name:'${name}'})">${equipped?'Equipped':label}</button>`;
+}
+function loadoutsPanel(player) {
+ const labels={hunt:'Hunt',arena:'Arena'};
+ return `<h2>Loadouts</h2><p>Equip your gear in Bag, then save it to Hunt or Arena. Applying a preset switches both slots.</p>
+  <div class=loadout-grid>${Object.entries(labels).map(([name,label])=>{
+   const saved=player.loadouts[name];
+   const missing=saved?loadoutMissing(player,saved):[];
+   return `<section class=loadout-card><h3>${label}</h3>
+     ${saved?`<p>Weapon · ${saved.wep?itemLabel(player.items[saved.wep]):'Empty'}<br>Armor · ${saved.arm?itemLabel(player.items[saved.arm]):'Empty'}</p>`:'<p>No preset saved.</p>'}
+     ${missing.length?`<p class=r>Unavailable · ${missing.map(esc).join(', ')}</p>`:''}
+     <div class=loadout-actions><button onclick="act('loadout_save',{name:'${name}'})">Save current gear</button>${loadoutButton(player,name,'Apply preset')}</div>
+    </section>`;
+  }).join('')}</div>`;
+}
+function gangRaidPanel(raid, player) {
+ const {boss,reward,hp,contributors}=raid;
+ const reset=new Date(raid.resetsAt);
+ const resetLabel=reset.toLocaleString(undefined,{weekday:'short',day:'numeric',month:'short',hour:'numeric',minute:'2-digit',timeZoneName:'short'});
+ const blocked=!hp?'Raid cleared':player.lv<boss.level?`Need Lv${boss.level}`:raid.attackedToday?'Attacked today':player.afk?'On AFK task':player.energy<boss.energy?`Need ${boss.energy} energy`:player.hp<player.maxhp*.2?'HP below 20%':'';
+ return `<section class=raid-panel><h2>Gang Raid · ${esc(boss.n)}</h2>
+  <p class=hunt-meta>Lv ${boss.level}+ · ${boss.energy} energy · One attempt per game day · Resets <time datetime="${reset.toISOString()}">${esc(resetLabel)}</time></p>
+  <p>Shared HP · <b>${hp.toLocaleString()} / ${boss.hp.toLocaleString()}</b></p>
+  <progress aria-label="Raid boss HP" value="${hp}" max="${boss.hp}"></progress>
+  <p class=g>Clear reward · ${reward.gold} gold and ${reward.core} Jade Core per contributor.</p>
+  <button ${blocked?'disabled':''} onclick="act('raid_attack',{gang:'${esc(raid.gang)}',week:${raid.week},day:'${esc(raid.day)}'})">${blocked||'Attack raid'}</button>
+  ${contributors.length?`<div class=raid-roster><table><thead><tr><th scope=col>Contributor</th><th scope=col>Damage</th></tr></thead>
+   <tbody>${contributors.map(entry=>`<tr><td>${esc(entry.name)}${entry.name===player.name?' (you)':''}</td><td>${entry.damage.toLocaleString()}</td></tr>`).join('')}</tbody></table></div>`:'<p class=hunt-meta>No damage recorded this week.</p>'}
+ </section>`;
+}
 function huntButton(player, index, level, energy, cleared=false){
  const reason=cleared?'Cleared this week':player.lv<level?`Need Lv${level}`:player.afk?'On AFK task':player.energy<energy?`Need ${energy} energy`:player.hp<player.maxhp*0.2?'HP below 20%':'';
  return `<button ${reason?'disabled':''} onclick="act('hunt',{mob:${index}})">${reason||'Fight'}</button>`;
@@ -348,10 +396,11 @@ function admAct(a,name){
 }
 function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
  const expandedComparisons=new Set(Array.from(document.querySelectorAll('details[data-gear-compare][open]'),detail=>detail.dataset.gearCompare));
- const tabs=['hunt','afk','contracts','arena','season','war','gang','craft','forge','shop','bag','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
- if(tab==='hunt')body=featuredHunts(m,I)+`<b>Standard Hunts</b> (10 energy each)<table>${S.mobs.map((x,i)=>`<tr><td>${esc(x.n)}</td><td>Lv${x.lv}</td><td>HP ${x.hp}</td><td>ATK ${x.atk}</td><td>${huntButton(m,i,Math.max(1,x.lv-2),10)}</td></tr>`).join('')}</table>`;
+ const tabs=['hunt','afk','contracts','arena','season','war','gang','craft','forge','shop','bag','loadouts','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
+ if(tab==='hunt')body=(m.loadouts.hunt?`<div class=quick-loadout>${loadoutButton(m,'hunt','Apply Hunt loadout')}</div>`:'')+featuredHunts(m,I)+`<b>Standard Hunts</b> (10 energy each)<table>${S.mobs.map((x,i)=>`<tr><td>${esc(x.n)}</td><td>Lv${x.lv}</td><td>HP ${x.hp}</td><td>ATK ${x.atk}</td><td>${huntButton(m,i,Math.max(1,x.lv-2),10)}</td></tr>`).join('')}</table>`;
  if(tab==='afk'){const mins=m.afk?Math.min(480,Math.floor((Date.now()-m.afk.start)/60000)):0;body=`<b>AFK Task: Net-Run</b><p>Runs even when you are offline (max 8h). Longer runs also find Circuit Scrap and Jade Cores.</p>`+(m.afk?`<p>Running for <b>${mins}</b> min. Estimated: <span class=g>${Math.round(mins*(1+m.lv*.5))} gold</span>, ${Math.round(mins*(1+m.lv*.3))} XP.</p><button onclick="act('afk_claim')">Claim &amp; Stop</button>`:`<button onclick="act('afk_start')">Start Task</button>`)}
  if(tab==='contracts')body=contractsPanel(m);
+ if(tab==='loadouts')body=loadoutsPanel(m);
  if(tab==='craft')body=`<b>Fabricator 工坊</b><p>Elite Alloy comes from the Chrome Revenant. Warden Fragments come from the weekly Neon Warden.</p><table>${Object.entries(S.recipes).map(([k,r])=>{
   const ok=Object.entries(r).every(([item,qty])=>have(m,item,qty));
   const materials=Object.entries(r).map(([item,qty])=>`<span class="${have(m,item,qty)?'':'r'}">${qty} ${item==='gold'?'gold':esc(I[item].n)}${I[item]?.type==='material'?` (${m.inv[item]||0} owned)`:''}</span>`).join(', ');
@@ -359,7 +408,7 @@ function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
  }).join('')}</table>`;
  if(tab==='forge')body=`<h2>Forge</h2><p>Upgrade equipped gear up to +${S.forgeCosts.length}. Upgrades always succeed and add power in Hunts.</p>
   <div class=forge-grid>${forgeSlot(m,'wep','Equipped weapon','ATK')}${forgeSlot(m,'arm','Equipped armor','DEF')}</div>`;
- if(tab==='arena'){const sh=m.shield>Date.now();body=`<b>PvP Arena</b> (15 energy). Season ${SN.no}: <span class=g>${m.sw}W / ${m.sl}L</span>, Rep <span class=g>${m.rep}</span> (${esc(m.tier)})${sh?' — <span class=r>You are protected</span>':''}
+ if(tab==='arena'){const sh=m.shield>Date.now();body=(m.loadouts.arena?`<div class=quick-loadout>${loadoutButton(m,'arena','Apply Arena loadout')}</div>`:'')+`<b>PvP Arena</b> (15 energy). Season ${SN.no}: <span class=g>${m.sw}W / ${m.sl}L</span>, Rep <span class=g>${m.rep}</span> (${esc(m.tier)})${sh?' — <span class=r>You are protected</span>':''}
   <br><span class=m>Matchmaking: opponents within ±5 levels and ±${S.match.gap} tier${S.match.gap>1?'s':''} of yours${S.match.gap>1?' (range widened because fewer than '+S.match.min+' players are in your tier)':''}. ▲ = higher tier, ▼ = lower tier.</span>
   <br><span class=m>PvP power: ATK ${m.pvpAtk} / DEF ${m.pvpDef} (gear and gang bonuses count 30% in PvP). Max 3 attacks per target per day.</span>
   <table><tr><th>Name</th><th>Lv</th><th>Tier</th><th>Gang</th><th>Odds</th><th>Win/Loss rep</th><th></th></tr>${S.arena.map(x=>`<tr><td>${esc(x.name)}</td><td>${x.lv}</td><td class=m>${esc(x.tier)} ${tg(x.tg)}</td><td>${x.gang?'['+esc(x.gang)+']':''}</td><td class="${OC[x.odds]}">${x.odds}</td><td><span class=ok>+${x.win}</span> / <span class=r>-${x.lose}</span></td><td>${x.protected?'<span class=m>protected</span>':x.busy?'<span class=m>hourly limit</span>':x.cd?'<span class=m>cooldown '+Math.ceil(x.cd/1000)+'s</span>':x.left<=0?'<span class=m>daily limit</span>':`<button onclick="act('pvp',{target:'${esc(x.name)}'})">${x.revenge?'Revenge (8e)':'Attack'}</button>`}</td></tr>`).join('')||'<tr><td colspan=7>No opponents in range</td></tr>'}</table>
@@ -382,6 +431,7 @@ function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
    <table>${S.gangs.map(x=>`<tr><td>${esc(x.name)}</td><td>Lv${x.level}</td><td>Rep ${x.rep}</td><td>${x.n}/${x.max}</td><td><button onclick="act('gang_join',{name:'${esc(x.name)}'})">Join</button></td></tr>`).join('')||'<tr><td>No gangs yet</td></tr>'}</table>`;
   else{const L=g.leader===m.name;body=`<b>${esc(g.name)}</b> Lv${g.level} — Rep ${g.rep} — Bank <span class=g>${g.bank}g</span><br><span class=m>Perk: all members +${g.level*2} ATK/DEF (30% in PvP). War points this week: ${W.myGangPoints}.</span>
    <p><input id=ga type=number min=1 placeholder="amount" style="width:100px"> <button onclick="act('gang_deposit',{amount:+$('ga').value})">Deposit</button> ${L?`<button onclick="act('gang_withdraw',{amount:+$('ga').value})">Withdraw</button> <button ${g.level>=10?'disabled':''} onclick="act('gang_upgrade')">Upgrade (${g.upcost}g)</button>`:''} <button onclick="if(confirm('Leave gang?'))act('gang_leave')">Leave</button></p>
+   ${S.gangRaid?gangRaidPanel(S.gangRaid,m):''}
    <table>${g.members.map(n=>`<tr><td>${esc(n)}${n===g.leader?' 👑':''}</td><td>${L&&n!==m.name?`<button onclick="act('gang_kick',{name:'${esc(n)}'})">Kick</button> <button onclick="act('gang_transfer',{name:'${esc(n)}'})">Make leader</button>`:''}</td></tr>`).join('')}</table>`}}
  if(tab==='shop')body=`<b>Black Market Shop</b><table>${S.shop.map(k=>`<tr><td>${itemLabel(I[k])}</td><td>${itemDetail(I[k])}</td><td class=g>${I[k].price}g</td><td><button ${m.gold<I[k].price?'disabled':''} onclick="act('buy',{key:'${k}'})">Buy</button></td></tr>`).join('')}</table>`;
  if(tab==='bag')body=`<b>Inventory</b>${gearSetStatus(m)}<table>${Object.entries(m.inv).map(([k,q])=>{const it=I[k];return`<tr><td>${itemLabel(it)} ×${q}</td><td>${itemDetail(it)}${gearComparison(m,k,'bag:'+k,expandedComparisons)}</td><td>${['weapon','armor'].includes(it.type)?`<button onclick="act('equip',{key:'${k}'})">Equip</button>`:''}${it.type==='use'?`<button onclick="act('use',{key:'${k}'})">Use</button>`:''}<button onclick="act('sell',{key:'${k}'})">Sell ${Math.floor(it.price/2)}g</button> <button onclick="listIt('${k}')">List on Market</button></td></tr>`}).join('')||'<tr><td>Empty</td></tr>'}</table>`;
