@@ -239,6 +239,10 @@ const ITEMS = {
   elite_alloy: { n: 'Elite Alloy', type: 'material', rarity: 'uncommon', price: 30 },
   warden_fragment: { n: 'Warden Fragment', type: 'material', rarity: 'rare', price: 100 }
 };
+const GEAR_SETS = [
+  { name: 'Jade Phantom', wep: 'jadefang', arm: 'ghostweave', huntHeal: 8 },
+  { name: 'Chrome Vanguard', wep: 'kestrel', arm: 'bastion', huntCrit: 3 }
+];
 const FORGE_COSTS = [
   { scrap: 6, gold: 40 },
   { elite_alloy: 2, gold: 100 },
@@ -281,6 +285,8 @@ const ri = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
 const maxhp = p => 100 + p.lv * 15, gear = (p, s) => p[s] ? ITEMS[p[s]].v : 0;
 const gangOf = p => G(p.gang), gbonus = p => { const g = gangOf(p); return g ? g.level * 2 : 0; };
 const atk = p => 8 + p.lv * 2 + gear(p, 'wep') + gbonus(p), def = p => 2 + p.lv + gear(p, 'arm') + gbonus(p);
+const baseItemKey = key => ITEMS[key]?.baseKey || key;
+const activeHuntSet = p => GEAR_SETS.find(set => set.wep === baseItemKey(p.wep) && set.arm === baseItemKey(p.arm));
 const huntAttack = p => atk(p) + (ITEMS[p.wep]?.forgeLevel || 0);
 const huntDefense = p => def(p) + (ITEMS[p.arm]?.forgeLevel || 0);
 const pAtk = p => 8 + p.lv * 2 + Math.floor((gear(p, 'wep') + gbonus(p)) * GEAR_PVP), pDef = p => 2 + p.lv + Math.floor((gear(p, 'arm') + gbonus(p)) * GEAR_PVP);
@@ -372,7 +378,7 @@ async function view(p, ctxTx) {
     title: p.titles[p.titles.length - 1] || null, lv: p.lv, xp: p.xp, need: p.lv * 50, hp: p.hp, maxhp: maxhp(p), energy: p.energy, maxenergy: MAX_ENERGY,
     tutorial: p.tutorial || null, gold: p.gold, atk: atk(p), def: def(p), huntAtk: huntAttack(p), huntDef: huntDefense(p), pvpAtk: pAtk(p), pvpDef: pDef(p), wep: p.wep, arm: p.arm, inv: p.inv, afk: p.afk, wins: p.wins,
     rep: p.rep, tier: t.n, nextTier: nx ? { n: nx.n, min: nx.min } : null, sf: p.sf, sw: p.sw, sl: p.sl, pw: p.pw, pl: p.pl,
-    career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS
+    career: p.career.slice(-5), shield: p.shield, notes: p.notes, gang: g ? gview(g) : null, items: ITEMS, gearSets: GEAR_SETS
   };
 }
 
@@ -475,10 +481,13 @@ const A = {
     p.energy -= energy;
     const weapon = ITEMS[p.wep];
     const armor = ITEMS[p.arm];
-    const critChance = (8 + (weapon?.huntCrit || 0)) / 100;
+    const set = activeHuntSet(p);
+    const critChance = (8 + (weapon?.huntCrit || 0) + (set?.huntCrit || 0)) / 100;
+    const victoryHeal = (weapon?.huntHeal || 0) + (set?.huntHeal || 0);
     const attack = huntAttack(p);
     const defense = huntDefense(p);
     const log = [`You encounter ${mob.n} (HP ${mob.hp}).`];
+    if (set) log.push(`${set.name} set bonus active.`);
     let enemyHp = mob.hp;
     let firstHit = true;
     while (enemyHp > 0 && p.hp > 0) {
@@ -511,8 +520,8 @@ const A = {
     p.xp += mob.xp;
     p.wins++;
     log.push(`Victory! +${mob.xp} XP, +${gold} gold.`);
-    if (weapon?.huntHeal) {
-      const recovered = Math.min(weapon.huntHeal, maxhp(p) - p.hp);
+    if (victoryHeal > 0) {
+      const recovered = Math.min(victoryHeal, maxhp(p) - p.hp);
       if (recovered > 0) {
         p.hp += recovered;
         log.push(`${weapon.n} restores ${recovered} HP.`);

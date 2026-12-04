@@ -29,6 +29,16 @@ tr.me td{background:#2a1850}.row{display:flex;gap:8px;flex-wrap:wrap}.row>div{fl
 .forge-slot ul{padding-left:1.4em}
 .forge-slot button{margin-top:auto}
 .forge-bonus{color:#ffd166}
+.gear-sets{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:8px;margin:8px 0 12px}
+.gear-set{border:1px solid #533777;background:#120a23;padding:8px}
+.gear-set.active{border-color:#3dff8f}
+.gear-set p{margin:3px 0 0}
+.gear-compare{margin-top:6px;min-width:150px}
+.gear-compare summary{cursor:pointer;color:#d8ccff}
+.gear-compare p,.gear-compare ul{margin:5px 0}
+.gear-compare ul{padding-left:1.3em}
+.compare-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,112px),1fr));gap:6px}
+.compare-gear{padding:5px;background:#120a23;border:1px solid #533777}
 </style></head><body><div id="app"><h1>CYBER DYNASTY<small>赛 博 王 朝</small></h1><div id="connection" role="status" hidden></div><div id="main">Connecting to Cyber Dynasty…</div></div>
 <script>
 let S=null,tab='hunt',chan='global',logs=[],AD=null,ADQ=[],authMode='login',noRec=null;
@@ -178,6 +188,60 @@ function itemDetail(item){
  const forgeBonus=item.forgeLevel?`<span class="item-perk forge-bonus">+${item.forgeLevel} ${item.type==='weapon'?'ATK':'DEF'} in Hunts</span>`:'';
  return esc(stat)+forgeBonus+(perk?`<span class=item-perk>${esc(perk)} PvE only.</span>`:'');
 }
+function setBonusText(set){
+ if(set.huntHeal)return `+${set.huntHeal} HP healed after a Hunt win`;
+ return `+${set.huntCrit} percentage points to Hunt crit chance`;
+}
+function setPieces(set, equipment){
+ return ['wep','arm'].filter(slot=>equipment[slot]===set[slot]);
+}
+function baseEquipment(player){
+ return {
+  wep:player.items[player.wep]?.baseKey||player.wep,
+  arm:player.items[player.arm]?.baseKey||player.arm
+ };
+}
+function gearSetStatus(player){
+ const equipment=baseEquipment(player);
+ return `<div class=gear-sets>${player.gearSets.map(set=>{
+  const equipped=setPieces(set,equipment);
+  const missing=['wep','arm'].filter(slot=>!equipped.includes(slot)).map(slot=>esc(player.items[set[slot]].n));
+  const active=missing.length===0;
+  return `<section class="gear-set ${active?'active':''}"><b>${esc(set.name)}</b> <span class="${active?'ok':'hunt-meta'}">${equipped.length}/2${active?' · Active':''}</span>
+   <p class=hunt-meta>${missing.length?`Equip ${missing.join(' and ')}.`:''}</p>
+   <p>${esc(setBonusText(set))}.</p></section>`;
+ }).join('')}</div>`;
+}
+function gearComparison(player, itemKey, rowKey, expanded){
+ const item=player.items[itemKey];
+ if(!item||!['weapon','armor'].includes(item.type))return '';
+ const slot=item.type==='weapon'?'wep':'arm';
+ const stat=slot==='wep'?'ATK':'DEF';
+ const current=player.items[player[slot]];
+ const baseDiff=item.v-(current?.v||0);
+ const forgeDiff=(item.forgeLevel||0)-(current?.forgeLevel||0);
+ const diffText=value=>value>0?`+${value}`:`${value}`;
+ const before=baseEquipment(player);
+ const after={...before,[slot]:item.baseKey||itemKey};
+ const setChanges=player.gearSets.flatMap(set=>{
+  const was=setPieces(set,before).length;
+  const next=setPieces(set,after).length;
+  if(was===next)return [];
+  const text=next===2?`Activates ${set.name} · ${setBonusText(set)}`
+   :was===2?`Loses ${set.name} bonus · ${setBonusText(set)}`
+   :`${set.name} · ${was}/2 → ${next}/2`;
+  return [`<li>${esc(text)}</li>`];
+ });
+ return `<details class=gear-compare data-gear-compare="${esc(rowKey)}" ${expanded.has(rowKey)?'open':''}>
+  <summary>Compare · ${diffText(baseDiff+forgeDiff)} Hunt ${stat}</summary>
+  <p>Base ${stat} ${diffText(baseDiff)} · Forge ${diffText(forgeDiff)}</p>
+  <div class=compare-grid>
+   <div class=compare-gear><b>Equipped</b><div>${current?itemLabel(current):'Empty slot'}</div>${itemDetail(current)}</div>
+   <div class=compare-gear><b>Preview</b><div>${itemLabel(item)}</div>${itemDetail(item)}</div>
+  </div>
+  ${setChanges.length?`<ul>${setChanges.join('')}</ul>`:''}
+ </details>`;
+}
 function huntButton(player, index, level, energy, cleared=false){
  const reason=cleared?'Cleared this week':player.lv<level?`Need Lv${level}`:player.afk?'On AFK task':player.energy<energy?`Need ${energy} energy`:player.hp<player.maxhp*0.2?'HP below 20%':'';
  return `<button ${reason?'disabled':''} onclick="act('hunt',{mob:${index}})">${reason||'Fight'}</button>`;
@@ -256,6 +320,7 @@ function admAct(a,name){
  adm(a,x);
 }
 function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
+ const expandedComparisons=new Set(Array.from(document.querySelectorAll('details[data-gear-compare][open]'),detail=>detail.dataset.gearCompare));
  const tabs=['hunt','afk','arena','season','war','gang','craft','forge','shop','bag','market','rank','chat','account'];if(m.admin)tabs.push('admin');let body='';
  if(tab==='hunt')body=featuredHunts(m,I)+`<b>Standard Hunts</b> (10 energy each)<table>${S.mobs.map((x,i)=>`<tr><td>${esc(x.n)}</td><td>Lv${x.lv}</td><td>HP ${x.hp}</td><td>ATK ${x.atk}</td><td>${huntButton(m,i,Math.max(1,x.lv-2),10)}</td></tr>`).join('')}</table>`;
  if(tab==='afk'){const mins=m.afk?Math.min(480,Math.floor((Date.now()-m.afk.start)/60000)):0;body=`<b>AFK Task: Net-Run</b><p>Runs even when you are offline (max 8h). Longer runs also find Circuit Scrap and Jade Cores.</p>`+(m.afk?`<p>Running for <b>${mins}</b> min. Estimated: <span class=g>${Math.round(mins*(1+m.lv*.5))} gold</span>, ${Math.round(mins*(1+m.lv*.3))} XP.</p><button onclick="act('afk_claim')">Claim &amp; Stop</button>`:`<button onclick="act('afk_start')">Start Task</button>`)}
@@ -291,8 +356,8 @@ function render(){if(!S)return;const m=S.me,I=m.items,W=S.war,SN=S.season;
    <p><input id=ga type=number min=1 placeholder="amount" style="width:100px"> <button onclick="act('gang_deposit',{amount:+$('ga').value})">Deposit</button> ${L?`<button onclick="act('gang_withdraw',{amount:+$('ga').value})">Withdraw</button> <button ${g.level>=10?'disabled':''} onclick="act('gang_upgrade')">Upgrade (${g.upcost}g)</button>`:''} <button onclick="if(confirm('Leave gang?'))act('gang_leave')">Leave</button></p>
    <table>${g.members.map(n=>`<tr><td>${esc(n)}${n===g.leader?' 👑':''}</td><td>${L&&n!==m.name?`<button onclick="act('gang_kick',{name:'${esc(n)}'})">Kick</button> <button onclick="act('gang_transfer',{name:'${esc(n)}'})">Make leader</button>`:''}</td></tr>`).join('')}</table>`}}
  if(tab==='shop')body=`<b>Black Market Shop</b><table>${S.shop.map(k=>`<tr><td>${itemLabel(I[k])}</td><td>${itemDetail(I[k])}</td><td class=g>${I[k].price}g</td><td><button ${m.gold<I[k].price?'disabled':''} onclick="act('buy',{key:'${k}'})">Buy</button></td></tr>`).join('')}</table>`;
- if(tab==='bag')body=`<b>Inventory</b><table>${Object.entries(m.inv).map(([k,q])=>{const it=I[k];return`<tr><td>${itemLabel(it)} ×${q}</td><td>${itemDetail(it)}</td><td>${['weapon','armor'].includes(it.type)?`<button onclick="act('equip',{key:'${k}'})">Equip</button>`:''}${it.type==='use'?`<button onclick="act('use',{key:'${k}'})">Use</button>`:''}<button onclick="act('sell',{key:'${k}'})">Sell ${Math.floor(it.price/2)}g</button> <button onclick="listIt('${k}')">List on Market</button></td></tr>`}).join('')||'<tr><td>Empty</td></tr>'}</table>`;
- if(tab==='market')body=`<b>Player Market</b> (5% tax)<table>${S.market.map(x=>`<tr><td>${itemLabel(I[x.key])} ×${x.qty}${I[x.key]?.v?`<br>${itemDetail(I[x.key])}`:''}</td><td>${esc(x.seller)}</td><td class=g>${x.price}g each</td><td>${x.seller===m.name?`<button onclick="act('market_cancel',{id:${x.id}})">Cancel</button>`:`<button onclick="act('market_buy',{id:${x.id}})">Buy ${x.price*x.qty}g</button>`}</td></tr>`).join('')||'<tr><td>No listings</td></tr>'}</table>`;
+ if(tab==='bag')body=`<b>Inventory</b>${gearSetStatus(m)}<table>${Object.entries(m.inv).map(([k,q])=>{const it=I[k];return`<tr><td>${itemLabel(it)} ×${q}</td><td>${itemDetail(it)}${gearComparison(m,k,'bag:'+k,expandedComparisons)}</td><td>${['weapon','armor'].includes(it.type)?`<button onclick="act('equip',{key:'${k}'})">Equip</button>`:''}${it.type==='use'?`<button onclick="act('use',{key:'${k}'})">Use</button>`:''}<button onclick="act('sell',{key:'${k}'})">Sell ${Math.floor(it.price/2)}g</button> <button onclick="listIt('${k}')">List on Market</button></td></tr>`}).join('')||'<tr><td>Empty</td></tr>'}</table>`;
+ if(tab==='market')body=`<b>Player Market</b> (5% tax)<table>${S.market.map(x=>`<tr><td>${itemLabel(I[x.key])} ×${x.qty}${I[x.key]?.v?`<br>${itemDetail(I[x.key])}${gearComparison(m,x.key,'market:'+x.id,expandedComparisons)}`:''}</td><td>${esc(x.seller)}</td><td class=g>${x.price}g each</td><td>${x.seller===m.name?`<button onclick="act('market_cancel',{id:${x.id}})">Cancel</button>`:`<button onclick="act('market_buy',{id:${x.id}})">Buy ${x.price*x.qty}g</button>`}</td></tr>`).join('')||'<tr><td>No listings</td></tr>'}</table>`;
  if(tab==='rank')body=`<b>Top Cultivators (level)</b><table>${S.rank.map((x,i)=>`<tr><td>#${i+1}</td><td>${esc(x.name)}</td><td>Lv${x.lv}</td><td>${x.wins} wins</td></tr>`).join('')}</table>
   <b>Top Gangs</b><table>${S.gangs.map((x,i)=>`<tr><td>#${i+1}</td><td>${esc(x.name)}</td><td>Lv${x.level}</td><td>Rep ${x.rep}</td><td>${x.n} members</td></tr>`).join('')||'<tr><td>None</td></tr>'}</table><p class=m>PvP ranking is in the SEASON tab.</p>`;
  if(tab==='chat')body=`<button class="${chan==='global'?'on':''}" onclick="chan='global';render()">Global</button> <button class="${chan==='gang'?'on':''}" onclick="chan='gang';render()">Gang</button><br><br>`+(m.muted?'<span class=r>You are muted.</span><br>':'')+(chan==='gang'?(m.gang?chatBox(S.gchat,'gang'):'Join a gang first.'):chatBox(S.chat,'global'));

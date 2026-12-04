@@ -60,3 +60,10 @@ Open the **Forge** tab to upgrade an equipped weapon or armor. Each upgrade alwa
 The upgrade follows the item when taken off, listed, bought or returned from the Market. Each tier has its own inventory stack. The shop's buyback price uses the base item price. Arena calculations use the base equipment stats.
 
 No database migration is needed. Older player inventories and listings are compatible with the Forge release. Versions before the Forge cannot interpret upgraded item IDs, so restore a pre-Forge backup if rolling the server back after upgrades have been created.
+
+## Gear sets and comparisons
+
+- Jade Phantom pairs Jadefang Blade with Ghostweave Mantle and adds 8 HP to Jadefang's victory heal, for up to 26 HP after a Hunt win.
+- Chrome Vanguard pairs Kestrel Arc Sabre with Bastion Carapace and adds 3 percentage points to Hunt crit chance, for 16% total with Kestrel and the base crit chance.
+- A set activates when both pieces are equipped. Any combination of Forge tiers works. Set bonuses apply in Hunts.
+- The Bag shows set progress and missing pieces. Open **Compare** on equipment in the Bag or Market to see the equipped item, base and Forge stat differences, and any set bonus that would activate or be lost.
