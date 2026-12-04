@@ -226,18 +226,44 @@ const TOP10_PRIZE = { gold: 250, core: 2 };
 const tierIdx = rep => { let i = 0; TIERS.forEach((t, j) => { if (rep >= t.min) i = j; }); return i; }, tierOf = rep => TIERS[tierIdx(rep)];
 const ITEMS = {
   tea: { n: 'Nano-Tea', type: 'use', heal: 60, price: 15 }, tea2: { n: 'Nano-Tea+', type: 'use', heal: 150, price: 40 }, stim: { n: 'Overclock Stim', type: 'use', energy: 30, price: 60 },
-  w1: { n: 'Plasma Katana', type: 'weapon', v: 6, price: 80 }, w2: { n: 'Neural Brush Staff', type: 'weapon', v: 12, price: 200 }, w3: { n: 'Dragon Vein Blade', type: 'weapon', v: 25, price: 600 },
-  a1: { n: 'Carbon Hanfu', type: 'armor', v: 4, price: 70 }, a2: { n: 'Holo Silk Robe', type: 'armor', v: 9, price: 180 }, a3: { n: 'Mandate Exo-Armor', type: 'armor', v: 18, price: 550 },
-  wc1: { n: 'Scrap Cutter', type: 'weapon', v: 10, price: 120 }, wc2: { n: 'Jade Pulse Blade', type: 'weapon', v: 20, price: 400 },
-  ac1: { n: 'Circuit Weave Vest', type: 'armor', v: 8, price: 100 }, ac2: { n: 'Jade Aegis', type: 'armor', v: 15, price: 380 },
-  scrap: { n: 'Circuit Scrap', type: 'junk', price: 6 }, core: { n: 'Jade Core', type: 'junk', price: 40 }
+  w1: { n: 'Plasma Katana', type: 'weapon', v: 6, price: 80 }, w2: { n: 'Neural Brush Staff', type: 'weapon', v: 12, price: 200 }, w3: { n: 'Dragon Vein Blade', rarity: 'uncommon', type: 'weapon', v: 25, price: 600 },
+  a1: { n: 'Carbon Hanfu', type: 'armor', v: 4, price: 70 }, a2: { n: 'Holo Silk Robe', type: 'armor', v: 9, price: 180 }, a3: { n: 'Mandate Exo-Armor', rarity: 'uncommon', type: 'armor', v: 18, price: 550 },
+  wc1: { n: 'Scrap Cutter', type: 'weapon', v: 10, price: 120 }, wc2: { n: 'Jade Pulse Blade', rarity: 'uncommon', type: 'weapon', v: 20, price: 400 },
+  ac1: { n: 'Circuit Weave Vest', type: 'armor', v: 8, price: 100 }, ac2: { n: 'Jade Aegis', rarity: 'uncommon', type: 'armor', v: 15, price: 380 },
+  scrap: { n: 'Circuit Scrap', type: 'junk', price: 6 }, core: { n: 'Jade Core', type: 'junk', price: 40 },
+  jadefang: { n: 'Jadefang Blade', type: 'weapon', rarity: 'rare', v: 26, price: 800, huntHeal: 18 },
+  kestrel: { n: 'Kestrel Arc Sabre', type: 'weapon', rarity: 'rare', v: 28, price: 850, huntCrit: 5 },
+  ghostweave: { n: 'Ghostweave Mantle', type: 'armor', rarity: 'rare', v: 18, price: 760, huntGuard: 20 },
+  bastion: { n: 'Bastion Carapace', type: 'armor', rarity: 'rare', v: 22, price: 820 },
+  neon_dragon: { n: 'Neon Dragon Exo-Armor', type: 'armor', rarity: 'legendary', v: 26, price: 1800, huntGuard: 45 },
+  elite_alloy: { n: 'Elite Alloy', type: 'material', rarity: 'uncommon', price: 30 },
+  warden_fragment: { n: 'Warden Fragment', type: 'material', rarity: 'rare', price: 100 }
 };
 const SHOP = ['tea', 'w1', 'w2', 'w3', 'a1', 'a2', 'a3'];
-const RECIPES = { tea2: { scrap: 3, gold: 10 }, stim: { core: 2, scrap: 5 }, wc1: { scrap: 8, core: 1, gold: 50 }, ac1: { scrap: 10, gold: 40 }, wc2: { core: 3, scrap: 10, gold: 150 }, ac2: { core: 4, scrap: 8, gold: 200 } };
+const RECIPES = {
+  tea2: { scrap: 3, gold: 10 }, stim: { core: 2, scrap: 5 },
+  wc1: { scrap: 8, core: 1, gold: 50 }, ac1: { scrap: 10, gold: 40 },
+  wc2: { core: 3, scrap: 10, gold: 150 }, ac2: { core: 4, scrap: 8, gold: 200 },
+  jadefang: { elite_alloy: 5, core: 2, gold: 350 },
+  kestrel: { elite_alloy: 6, core: 2, gold: 400 },
+  ghostweave: { elite_alloy: 4, core: 2, gold: 300 },
+  bastion: { elite_alloy: 6, core: 2, gold: 400 },
+  neon_dragon: { warden_fragment: 10, core: 4, gold: 1000 }
+};
 const MOBS = [
   { n: 'Rogue Drone', lv: 1, hp: 40, atk: 8, def: 1, xp: 12, g: [6, 12] }, { n: 'Jiangshi.exe', lv: 3, hp: 70, atk: 12, def: 3, xp: 22, g: [10, 20] },
   { n: 'Corp Samurai', lv: 6, hp: 120, atk: 20, def: 6, xp: 40, g: [20, 36] }, { n: 'Neon Oni', lv: 10, hp: 220, atk: 34, def: 10, xp: 80, g: [40, 70] },
-  { n: 'Emperor AI Fragment', lv: 15, hp: 420, atk: 55, def: 18, xp: 160, g: [90, 150] }
+  { n: 'Emperor AI Fragment', lv: 15, hp: 420, atk: 55, def: 18, xp: 160, g: [90, 150] },
+  {
+    n: 'Chrome Revenant', kind: 'elite', lv: 8, hp: 155, atk: 26, def: 8, xp: 55, g: [30, 52],
+    energy: 15, material: 'elite_alloy', gearDrops: [
+      ['jadefang', 3], ['kestrel', 3], ['ghostweave', 3], ['bastion', 3]
+    ]
+  },
+  {
+    n: 'Neon Warden', kind: 'weekly', lv: 12, hp: 260, atk: 37, def: 12, xp: 110, g: [60, 100],
+    energy: 25, material: 'warden_fragment', gearDrops: [['neon_dragon', 2], ['jadefang', 8]]
+  }
 ];
 const ri = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
 const maxhp = p => 100 + p.lv * 15, gear = (p, s) => p[s] ? ITEMS[p[s]].v : 0;
@@ -248,6 +274,11 @@ const mitig = d => 60 / (60 + d);
 
 const weekId = (now = Date.now()) => Math.floor((Math.floor((now + TZ * 3600e3) / 864e5) + 3) / 7);
 const weekEnd = id => ((id + 1) * 7 - 3) * 864e5 - TZ * 3600e3;
+const huntLevel = mob => mob.kind ? mob.lv : Math.max(1, mob.lv - 2);
+const specialHunt = (mob, index) => ({
+  index, n: mob.n, kind: mob.kind, lv: huntLevel(mob), hp: mob.hp, atk: mob.atk, energy: mob.energy,
+  material: mob.material, gearDrops: mob.gearDrops
+});
 const seasonId = (now = Date.now()) => Math.floor(weekId(now) / SEASON_WEEKS);
 const seasonEnd = id => weekEnd(id * SEASON_WEEKS + SEASON_WEEKS - 1);
 const dayKey = () => new Date(Date.now() + TZ * 3600e3).toISOString().slice(0, 10);
@@ -405,18 +436,86 @@ const isBanned = p => { if (!p.ban) return false; if (p.ban.until === 0 || p.ban
 
 const A = {
   hunt(p, b) {
-    const idx = clamp(+b.mob | 0, 0, MOBS.length - 1), m0 = MOBS[idx]; if (m0.lv > p.lv + 2) throw 'Too strong! Need Lv' + (m0.lv - 2);
-    if (p.afk) throw 'You are busy with an AFK task.'; if (p.energy < 10) throw 'Not enough energy (10).'; if (p.hp < maxhp(p) * 0.2) throw 'HP too low. Heal or rest.';
-    p.energy -= 10; const m = { ...m0 }, L = [`You encounter ${m.n} (HP ${m.hp}).`];
-    while (m.hp > 0 && p.hp > 0) {
-      let d = Math.max(1, Math.round(atk(p) * (0.85 + Math.random() * 0.3) - m.def / 2)); const c = Math.random() < 0.08; if (c) d = Math.round(d * 1.6); m.hp -= d; L.push(`You hit for ${d}${c ? ' (CRIT)' : ''}.`); if (m.hp <= 0) break;
-      const e = Math.max(1, Math.round(m.atk * (0.85 + Math.random() * 0.3) - def(p) / 2)); p.hp = Math.max(0, p.hp - e); L.push(`${m.n} hits you for ${e}.`);
+    const idx = Number(b.mob);
+    const mob = MOBS[idx];
+    if (b.mob == null || b.mob === '' || !Number.isInteger(idx) || !mob) throw 'Unknown hunt.';
+    const week = weekId();
+    const energy = mob.energy || 10;
+    if (p.lv < huntLevel(mob)) throw `Too strong! Need Lv${huntLevel(mob)}.`;
+    if (mob.kind === 'weekly' && p.wardenWinWeek === week) throw 'You already defeated Neon Warden this week.';
+    if (p.afk) throw 'You are busy with an AFK task.';
+    if (p.energy < energy) throw `Not enough energy (${energy}).`;
+    if (p.hp < maxhp(p) * 0.2) throw 'HP too low. Heal or rest.';
+
+    p.energy -= energy;
+    const weapon = ITEMS[p.wep];
+    const armor = ITEMS[p.arm];
+    const critChance = (8 + (weapon?.huntCrit || 0)) / 100;
+    const attack = atk(p);
+    const defense = def(p);
+    const log = [`You encounter ${mob.n} (HP ${mob.hp}).`];
+    let enemyHp = mob.hp;
+    let firstHit = true;
+    while (enemyHp > 0 && p.hp > 0) {
+      let damage = Math.max(1, Math.round(attack * (0.85 + Math.random() * 0.3) - mob.def / 2));
+      const crit = Math.random() < critChance;
+      if (crit) damage = Math.round(damage * 1.6);
+      enemyHp -= damage;
+      log.push(`You hit for ${damage}${crit ? ' (CRIT)' : ''}.`);
+      if (enemyHp <= 0) break;
+      let incoming = Math.max(1, Math.round(mob.atk * (0.85 + Math.random() * 0.3) - defense / 2));
+      if (firstHit && armor?.huntGuard) {
+        const guarded = Math.max(1, Math.round(incoming * (1 - armor.huntGuard / 100)));
+        if (guarded < incoming) log.push(`${armor.n} absorbs ${incoming - guarded} damage.`);
+        incoming = guarded;
+      }
+      firstHit = false;
+      p.hp = Math.max(0, p.hp - incoming);
+      log.push(`${mob.n} hits you for ${incoming}.`);
     }
-    if (p.hp <= 0) { p.hp = 1; const lost = Math.floor(p.gold * 0.1); p.gold -= lost; L.push(`You were defeated and lost ${lost} gold.`); return { log: L }; }
-    const g = ri(...m.g); p.gold += g; p.xp += m.xp; p.wins++; L.push(`Victory! +${m.xp} XP, +${g} gold.`);
-    if (Math.random() < 0.5) { const q = ri(1, 2); addItem(p, 'scrap', q); L.push(`Drop: ${q}x Circuit Scrap`); }
-    if (Math.random() < 0.08 + idx * 0.04) { addItem(p, 'core'); L.push('Rare drop: Jade Core!'); }
-    levelUp(p, L); return { log: L };
+    if (p.hp <= 0) {
+      p.hp = 1;
+      const lost = Math.floor(p.gold * 0.1);
+      p.gold -= lost;
+      log.push(`You were defeated and lost ${lost} gold.`);
+      return { log };
+    }
+
+    const gold = ri(...mob.g);
+    p.gold += gold;
+    p.xp += mob.xp;
+    p.wins++;
+    log.push(`Victory! +${mob.xp} XP, +${gold} gold.`);
+    if (weapon?.huntHeal) {
+      const recovered = Math.min(weapon.huntHeal, maxhp(p) - p.hp);
+      if (recovered > 0) {
+        p.hp += recovered;
+        log.push(`${weapon.n} restores ${recovered} HP.`);
+      }
+    }
+    if (mob.kind) {
+      if (mob.kind === 'weekly') p.wardenWinWeek = week;
+      addItem(p, mob.material);
+      log.push(`Guaranteed drop: ${ITEMS[mob.material].n}.`);
+      let roll = Math.random() * 100;
+      for (const [item, chance] of mob.gearDrops) {
+        if (roll < chance) {
+          addItem(p, item);
+          log.push(`${ITEMS[item].rarity.toUpperCase()} DROP: ${ITEMS[item].n}!`);
+          break;
+        }
+        roll -= chance;
+      }
+    } else {
+      if (Math.random() < 0.5) {
+        const qty = ri(1, 2);
+        addItem(p, 'scrap', qty);
+        log.push(`Drop: ${qty}x Circuit Scrap`);
+      }
+      if (Math.random() < 0.08 + idx * 0.04) { addItem(p, 'core'); log.push('Rare drop: Jade Core!'); }
+    }
+    levelUp(p, log);
+    return { log };
   },
   afk_start(p) { if (p.afk) throw 'Already on a task.'; p.afk = { start: Date.now() }; return {}; },
   afk_claim(p) {
@@ -437,12 +536,13 @@ const A = {
     } if (it.energy) p.energy = Math.min(MAX_ENERGY, p.energy + it.energy); return { log: ['Used ' + it.n] };
   },
   craft(p, b) {
-    const r = RECIPES[b.key]; if (!r) throw 'Unknown recipe.';
+    if (!Object.hasOwn(RECIPES, b.key)) throw 'Unknown recipe.';
+    const r = RECIPES[b.key];
     for (const k in r) { if (k === 'gold' ? p.gold < r[k] : (p.inv[k] || 0) < r[k]) throw 'Missing materials.'; }
     for (const k in r) { if (k === 'gold') p.gold -= r[k]; else addItem(p, k, -r[k]); } addItem(p, b.key); return { log: ['Crafted ' + ITEMS[b.key].n + '!'] };
   },
   market_list(p, b, ctxTx) {
-    const q = Math.max(1, b.qty | 0), pr = Math.floor(b.price); if (!ITEMS[b.key] || (p.inv[b.key] || 0) < q) throw 'Not enough items.'; if (!(pr > 0 && pr <= 1e9)) throw 'Bad price.';
+    const q = Math.max(1, b.qty | 0), pr = Math.floor(b.price); if (!Object.hasOwn(ITEMS, b.key) || (p.inv[b.key] || 0) < q) throw 'Not enough items.'; if (!(pr > 0 && pr <= 1e9)) throw 'Bad price.';
     addItem(p, b.key, -q); qRun(ctxTx, 'INSERT INTO market(seller,item,qty,price) VALUES(?,?,?,?)', [p.name, b.key, q, pr]); return { log: ['Listed on market.'] };
   },
   async market_buy(p, b, ctxTx) {
@@ -606,6 +706,7 @@ async function seasonView(p, ctxTx, seasonRolled) {
 }
 async function stateView(p, ctxTx, seasonRolled) {
   const mePlayer = { ...p };
+  const huntWeek = weekId();
   refresh(mePlayer);
   const me = await view(mePlayer, ctxTx), mg = allowedGap(p), ti = tierIdx(p.rep), dk = dayKey();
   const arena = arenaRows(p, mg).map(x => {
@@ -624,7 +725,10 @@ async function stateView(p, ctxTx, seasonRolled) {
   ]);
   const gangs = Array.from(UG.values()).sort((a, b) => b.rep - a.rep).slice(0, 10).map(g => ({ name: g.name, level: g.level, rep: g.rep, leader: g.leader, n: g.members.length, max: GANG_MAX }));
   return {
-    me, announce: KV.announce, market: mktRes.rows, shop: SHOP, mobs: MOBS, recipes: RECIPES, war: warView(p), season, pending: pend,
+    me, announce: KV.announce, market: mktRes.rows, shop: SHOP, mobs: MOBS.filter(mob => !mob.kind),
+    specialHunts: MOBS.map((mob, index) => mob.kind ? specialHunt(mob, index) : null).filter(Boolean),
+    weeklyHunt: { cleared: p.wardenWinWeek === huntWeek, resetsAt: weekEnd(huntWeek) },
+    recipes: RECIPES, war: warView(p), season, pending: pend,
     chat: chatRes.rows.reverse(), gchat: gchatRes.rows.reverse(), rank: rank.rows, match: { gap: mg, min: MM_MIN_POOL }, arena, gangs, gangCost: GANG_COST
   };
 }

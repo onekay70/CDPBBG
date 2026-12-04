@@ -38,3 +38,11 @@ Use one game-server instance initially. The database transaction now covers both
 - Behind a trusted TLS proxy, use `TRUST_PROXY=1 FORCE_HTTPS=1` and keep the origin accessible only from the proxy.
 - For direct TLS, set `TLS_CERT`, `TLS_KEY` and `PORT`. Use `HTTP_REDIRECT_PORT` if needed.
 - Game options include `TZ_OFFSET_HOURS`, `WAR_JOIN_HOURS`, `SEASON_WEEKS`, `SEASON_CARRY`, `SEASON_MIN_FIGHTS`, `MATCH_MIN_POOL`, `SESSION_DAYS` and `REG_PER_HOUR`.
+
+## Elite Hunts and weekly boss
+
+- **Chrome Revenant** unlocks at level 8 and costs 15 energy. A win always drops 1 Elite Alloy and has a 12% chance to drop one of four Rare equipment pieces (3% each).
+- **Neon Warden** unlocks at level 12 and costs 25 energy. A win always drops 1 Warden Fragment and can also drop Neon Dragon Exo-Armor (2%) or Jadefang Blade (8%). Each player can win once per game week. A defeat still costs energy and allows another attempt. The boss resets at the same weekly boundary as Gang War.
+- The Fabricator crafts Rare gear with Elite Alloy and forges Neon Dragon Exo-Armor with 10 Warden Fragments, 4 Jade Cores and 1,000 gold. Materials and gear can be traded through the existing Market.
+- Fixed ATK and DEF bonuses follow the existing Arena scaling. Special gear effects apply only to Hunts.
+- The update uses the existing player and inventory storage. An existing database can be reused without a schema migration.
